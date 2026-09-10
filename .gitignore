@@ -1,0 +1,64 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Claude Code
+.claude/
+
+# Serena
+.serena/
+
+# Xcode build output
+.xcodebuild*/
+
+# Model weights (large files)
+*.safetensors
+*.bin
+*.gguf
+*.npy
+*.pt
+
+# Generated videos / audio / images
+*.mp4
+*.wav
+*.png
+*.jpg
+*.jpeg
+# Allow assets in docs (READMEs reference these)
+!docs/**/*.mp4
+!docs/**/*.wav
+!docs/**/*.png
+!docs/**/*.jpg
+!docs/**/*.jpeg
+
+# Profiling artifacts
+*.profraw
+*.profdata
+profile_results/
+/benchmarks/
+
+# Release packaging output (scripts/package-release.sh)
+/dist/
+
+# Temporary files
+*.tmp
+/tmp/
+swift-mlx-profiler
