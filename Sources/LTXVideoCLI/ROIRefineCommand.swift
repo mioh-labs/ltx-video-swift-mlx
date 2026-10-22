@@ -201,13 +201,15 @@ struct ROIRefineSceneRequest: Decodable {
     let masks: String
     let frames: Int
     let fps: Double
-    /// written as raw Float16, frames x 3 x 512 x 512 planar RGB in 0...1
+    /// written as raw Float16, frames x 3 x outputSide x outputSide planar RGB in 0...1
     let output: String
     let seed: UInt64?
     /// true width / height of the square crops (mioh stretches each axis to 256 separately); default 1
     let aspect: Double?
     /// longer side of the scene's crop in source pixels; picks the window side (default 512)
     let cropSide: Int?
+    /// side of the returned square frames (512 or 1024; default 512)
+    let outputSide: Int?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -239,7 +241,8 @@ struct ROIRefineServer: AsyncParsableCommand {
                 let masks: [Float] = maskData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
                 let output = try await session.refineScene(
                     restored: restored, masks: masks, frames: request.frames, fps: request.fps,
-                    aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512, seed: request.seed ?? 42)
+                    aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512,
+                    outputSide: request.outputSide ?? ROIRefineSession.outputSide, seed: request.seed ?? 42)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
                 print(String(format: "ok %.1f", Date().timeIntervalSince(tic)))
             } catch {

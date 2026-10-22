@@ -41,13 +41,14 @@ public final class ROIRefineSession: @unchecked Sendable {
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         dit = try await CoreAIDiTGroups(directory: pack.appendingPathComponent("blocks"))
         let forced = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_SIDE"].flatMap(Int.init)
-        windowSides = forced.map { [$0] } ?? ([256, 384].filter {
-            FileManager.default.fileExists(atPath: pack.appendingPathComponent("constants/size-\($0)").path)
-        } + [512])
+        windowSides = forced.map { [$0] } ?? ([256, 384, 512, 768, 1024].filter {
+            $0 == 512 || FileManager.default.fileExists(atPath: pack.appendingPathComponent("constants/size-\($0)").path)
+        })
     }
 
     /// The smallest window that holds the crop at its source resolution: a crop of up to 256 source pixels gains
-    /// nothing from being drawn at 512, and a 256 window costs about a quarter.
+    /// nothing from being drawn at 512, and a 256 window costs about a quarter. Larger crops get a 768 or 1024
+    /// window when the pack has its constants (and variable DiT groups that take that many tokens).
     func windowSide(cropSide: Int) -> Int {
         windowSides.first { cropSide <= $0 } ?? windowSides.last!
     }
@@ -86,14 +87,14 @@ public final class ROIRefineSession: @unchecked Sendable {
     }
 
     /// `restored`: frames x 3 x 256 x 256 planar RGB in 0...1. `masks`: frames x 256 x 256 (mosaic area > 0.5).
-    /// Returns frames x 3 x 512 x 512 planar RGB in 0...1.
+    /// Returns frames x 3 x outputSide x outputSide planar RGB in 0...1.
     /// `aspect` is the true width / height of what the square crop shows (mioh scales a scene's crop width and
     /// height to 256 separately). The model is given the crop at its true shape, centered in the 512 square with
     /// the edges repeated, and its output is stretched back to the square. `cropSide` is the crop's longer side in
-    /// source pixels; it picks the window side (`windowSide`).
+    /// source pixels; it picks the window side (`windowSide`). The result is `outputSide` square (512 or 1024).
     public func refineScene(
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
-        seed: UInt64 = 42
+        outputSide: Int = 512, seed: UInt64 = 42
     ) async throws -> [Float16] {
         let side = Self.inputSide, plane = side * side
         guard frames > 0, restored.count == frames * 3 * plane, masks.count == frames * plane else {
@@ -115,10 +116,10 @@ public final class ROIRefineSession: @unchecked Sendable {
                                        constants: constants, seed: seed)
             : try await blendedWindows(video: video, masks: canvasMasks, maskSide: maskSide, frames: frames,
                                        constants: constants, seed: seed)
-        var frames512 = shape.fromCanvas(done.transposed(0, 3, 1, 2), canvas: canvas, output: Self.outputSide)
-        frames512 = MLX.clip(frames512, min: 0, max: 1).asType(.float16)
-        MLX.eval(frames512)
-        return frames512.asArray(Float16.self)
+        var result = shape.fromCanvas(done.transposed(0, 3, 1, 2), canvas: canvas, output: outputSide)
+        result = MLX.clip(result, min: 0, max: 1).asType(.float16)
+        MLX.eval(result)
+        return result.asArray(Float16.self)
     }
 
     /// Windows spread evenly with at least `windowOverlap` frames in common, each drawn on its own (seed varies per
