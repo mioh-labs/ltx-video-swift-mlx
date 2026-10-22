@@ -1,0 +1,251 @@
+// ROIRefineCommand.swift - mioh: redraw the mosaic-ROI tokens of restored clips with a reference IC-LoRA
+// Copyright 2025
+
+import ArgumentParser
+import Foundation
+import LTXVideo
+
+/// One clip to refine, as written in the --jobs JSON: the restored crop, its latent-grid token mask (raw
+/// little-endian Float32, F*H*W values, 1 = draw), where to write, and the sigma schedule.
+struct ROIRefineJobSpec: Decodable {
+    let source: String
+    let tokenMask: String
+    let output: String
+    let sigmas: [Float]?
+    let seed: UInt64?
+}
+
+struct ROIRefine: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "roi-refine",
+        abstract: "Redraw only the ROI tokens of restored clips (reference IC-LoRA + mask), loading the model once"
+    )
+
+    @Option(name: .long, help: "Prompt")
+    var prompt: String
+
+    @Option(name: .long, help: "JSON list of jobs: {source, tokenMask, output, sigmas, seed?}")
+    var jobs: String
+
+    @Option(name: .long, help: "IC-LoRA .safetensors (ltx-trainer output)")
+    var lora: String?
+
+    @Option(name: .long, help: "LoRA scale factor")
+    var loraScale: Float = 1.0
+
+    @Option(name: .long, help: "Width") var width: Int = 512
+    @Option(name: .long, help: "Height") var height: Int = 512
+    @Option(name: .long, help: "Frames (8n+1)") var frames: Int = 33
+    @Option(name: .long, help: "Output fps") var fps: Double = 30000.0 / 1001.0
+
+    @Option(name: .long, help: "Transformer quantization: bf16, qint8, int4, nvfp4, mxfp8")
+    var transformerQuant: String = "qint8"
+
+    @Option(name: .long, help: "Path to local LTX unified weights file (e.g. a Sulphur 2 checkpoint)")
+    var ltxWeights: String?
+
+    @Option(name: .long, help: "Path to local Gemma model directory")
+    var gemmaPath: String?
+
+    @Option(name: .long, help: "Custom directory for model storage")
+    var modelsDir: String?
+
+    @Option(name: .long, help: "Model variant (default: distilled)")
+    var model: String = "distilled"
+
+    @Option(name: .long, help: "Saved prompt embedding (.safetensors): read if present, else written after encoding")
+    var promptEmbedding: String?
+
+    @Flag(name: .long, help: "Debug logging") var debug: Bool = false
+
+    mutating func run() async throws {
+        if let dir = modelsDir { LTXModelRegistry.customModelsDirectory = URL(fileURLWithPath: dir) }
+        if debug { LTXDebug.enableDebugMode() }
+        let specs = try JSONDecoder().decode(
+            [ROIRefineJobSpec].self, from: Data(contentsOf: URL(fileURLWithPath: jobs)))
+        let list = try specs.map { spec -> ROIRefineJob in
+            let data = try Data(contentsOf: URL(fileURLWithPath: spec.tokenMask))
+            let mask: [Float] = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            guard let sigmas = spec.sigmas else { throw ValidationError("job \(spec.output) has no sigmas") }
+            return ROIRefineJob(sourceVideoPath: spec.source, tokenMask: mask, outputPath: spec.output,
+                                sigmas: sigmas, seed: spec.seed ?? 42)
+        }
+        guard let quant = TransformerQuantization(rawValue: transformerQuant) else {
+            throw ValidationError("Invalid transformer quantization: \(transformerQuant)")
+        }
+        let pipeline = LTXPipeline(model: try parseModelVariant(model),
+                                   quantization: LTXQuantizationConfig(transformer: quant))
+        let printer = DownloadProgressPrinter()
+        let start = Date()
+        try await pipeline.loadModels(
+            progressCallback: { printer.report($0) }, gemmaModelPath: gemmaPath, ltxWeightsPath: ltxWeights,
+            skipGemma: promptEmbedding.map { FileManager.default.fileExists(atPath: $0) } ?? false)
+        print(String(format: "models loaded in %.1fs", Date().timeIntervalSince(start)))
+        fflush(stdout)
+
+        let batchStart = Date()
+        try await pipeline.generateROIRefine(
+            prompt: prompt, jobs: list, loraPath: lora, width: width, height: height, numFrames: frames,
+            fps: fps, loraScale: loraScale, promptEmbeddingPath: promptEmbedding
+        ) { index, t in
+            print(String(format: "%@  %.1fs (encode %.1f, %d steps %.1f, decode %.1f, export %.1f)",
+                         list[index].outputPath, t.total, t.encode, list[index].sigmas.count - 1, t.denoise,
+                         t.decode, t.export))
+            fflush(stdout)
+        }
+        print(String(format: "batch %.1fs for %d windows (prompt + LoRA once)",
+                     Date().timeIntervalSince(batchStart), list.count))
+    }
+}
+
+struct ExportMiohPack: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "export-mioh-pack",
+        abstract: "Quantize a bf16 LTX-2.3 checkpoint once and write it with its video VAE / connector as one mioh pack"
+    )
+
+    @Option(name: .long, help: "bf16 unified checkpoint (e.g. sulphur_distil_bf16.safetensors)")
+    var input: String
+
+    @Option(name: .shortAndLong, help: "Output pack .safetensors")
+    var output: String
+
+    @Option(name: .long, help: "Quantization: qint8, int4, nvfp4, mxfp8")
+    var mode: String = "qint8"
+
+    @Option(name: .long, help: "IC-LoRA to bake into the pack (then run roi-refine without --lora)")
+    var lora: String?
+
+    @Option(name: .long, help: "LoRA scale factor")
+    var loraScale: Float = 1.0
+
+    mutating func run() async throws {
+        guard let quant = TransformerQuantization(rawValue: mode), quant.needsQuantization else {
+            throw ValidationError("Invalid mode: \(mode)")
+        }
+        let pipeline = LTXPipeline(model: .distilled, quantization: LTXQuantizationConfig(transformer: quant))
+        let start = Date()
+        try await pipeline.loadModels(progressCallback: nil, ltxWeightsPath: input, skipGemma: true)
+        if let lora {
+            // fused into the quantized layers exactly as roi-refine --lora does at run time; the unfuse
+            // originals it keeps are freed with the pipeline after the write
+            let fused = try await pipeline.fuseLoRA(from: lora, scale: loraScale)
+            print("baked \(fused) LoRA layer-pairs from \(lora)")
+        }
+        try await pipeline.exportMiohPack(checkpointPath: input, to: output)
+        let size = (try FileManager.default.attributesOfItem(atPath: output)[.size] as? Int64) ?? 0
+        print(String(format: "wrote %@ (%.1f GB) in %.0fs", output, Double(size) / 1e9, Date().timeIntervalSince(start)))
+    }
+}
+
+struct ROIRefineCoreAI: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "roi-refine-coreai",
+        abstract: "ROI refine with the DiT as Core AI assets and the video VAE in MLX (Gemma and the MLX transformer never load)"
+    )
+
+    @Option(name: .long, help: "JSON list of jobs: {source, tokenMask, output, seed?} (sigmas come from --constants)")
+    var jobs: String
+
+    @Option(name: .long, help: "Directory of the 12 Core AI groupNN.aimodel assets")
+    var groups: String
+
+    @Option(name: .long, help: "Precomputed constants .safetensors (export_ltx23_roi_refine_constants.py)")
+    var constants: String
+
+    @Option(name: .long, help: "Video VAE weights (.safetensors with the checkpoint's vae.* tensors)")
+    var vae: String
+
+    @Option(name: .long, help: "Width") var width: Int = 512
+    @Option(name: .long, help: "Height") var height: Int = 512
+    @Option(name: .long, help: "Frames (8n+1)") var frames: Int = 33
+    @Option(name: .long, help: "Output fps") var fps: Double = 30000.0 / 1001.0
+
+    @Flag(name: .long, help: "Debug logging") var debug: Bool = false
+
+    mutating func run() async throws {
+        if debug { LTXDebug.enableDebugMode() }
+        let specs = try JSONDecoder().decode(
+            [ROIRefineJobSpec].self, from: Data(contentsOf: URL(fileURLWithPath: jobs)))
+        let list = try specs.map { spec -> ROIRefineJob in
+            let data = try Data(contentsOf: URL(fileURLWithPath: spec.tokenMask))
+            let mask: [Float] = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            return ROIRefineJob(sourceVideoPath: spec.source, tokenMask: mask, outputPath: spec.output,
+                                sigmas: spec.sigmas ?? [], seed: spec.seed ?? 42)
+        }
+        let pipeline = LTXPipeline(model: .distilled)
+        let start = Date()
+        try await pipeline.loadVideoVAEOnly(path: vae)
+        print(String(format: "VAE loaded in %.1fs", Date().timeIntervalSince(start)))
+        fflush(stdout)
+        guard #available(macOS 27.0, *) else { throw ValidationError("roi-refine-coreai needs macOS 27 (Core AI)") }
+        let batchStart = Date()
+        try await pipeline.generateROIRefineCoreAI(
+            jobs: list, groupsDirectory: groups, constantsPath: constants, width: width, height: height,
+            numFrames: frames, fps: fps
+        ) { index, t in
+            print(String(format: "%@  %.1fs (encode %.1f, denoise %.1f, decode %.1f, export %.1f)",
+                         list[index].outputPath, t.total, t.encode, t.denoise, t.decode, t.export))
+            fflush(stdout)
+        }
+        print(String(format: "batch %.1fs for %d windows (Core AI DiT + MLX VAE)",
+                     Date().timeIntervalSince(batchStart), list.count))
+    }
+}
+
+/// One scene request on the server's stdin (one JSON object per line).
+struct ROIRefineSceneRequest: Decodable {
+    /// raw Float16, frames x 3 x 256 x 256 planar RGB in 0...1
+    let restored: String
+    /// raw Float32, frames x 256 x 256
+    let masks: String
+    let frames: Int
+    let fps: Double
+    /// written as raw Float16, frames x 3 x 512 x 512 planar RGB in 0...1
+    let output: String
+    let seed: UInt64?
+    /// true width / height of the square crops (mioh stretches each axis to 256 separately); default 1
+    let aspect: Double?
+    /// longer side of the scene's crop in source pixels; picks the window side (default 512)
+    let cropSide: Int?
+}
+
+struct ROIRefineServer: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "roi-refine-server",
+        abstract: "Resident ROI refine for mioh: loads a refine pack once, then refines one scene per stdin line"
+    )
+
+    @Option(name: .long, help: "Refine pack directory (blocks/, vae.safetensors, constants/)")
+    var pack: String
+
+    @Flag(name: .long, help: "Debug logging") var debug: Bool = false
+
+    mutating func run() async throws {
+        if debug { LTXDebug.enableDebugMode() }
+        guard #available(macOS 27.0, *) else { throw ValidationError("roi-refine-server needs macOS 27 (Core AI)") }
+        let start = Date()
+        let session = try await ROIRefineSession(pack: URL(fileURLWithPath: pack))
+        print(String(format: "ready %.1f", Date().timeIntervalSince(start)))
+        fflush(stdout)
+        while let line = readLine() {
+            guard !line.isEmpty else { continue }
+            let tic = Date()
+            do {
+                let request = try JSONDecoder().decode(ROIRefineSceneRequest.self, from: Data(line.utf8))
+                let restoredData = try Data(contentsOf: URL(fileURLWithPath: request.restored))
+                let maskData = try Data(contentsOf: URL(fileURLWithPath: request.masks))
+                let restored: [Float16] = restoredData.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
+                let masks: [Float] = maskData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let output = try await session.refineScene(
+                    restored: restored, masks: masks, frames: request.frames, fps: request.fps,
+                    aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512, seed: request.seed ?? 42)
+                try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
+                print(String(format: "ok %.1f", Date().timeIntervalSince(tic)))
+            } catch {
+                print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
+            }
+            fflush(stdout)
+        }
+    }
+}

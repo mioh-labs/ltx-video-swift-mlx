@@ -186,7 +186,7 @@ public actor LTXPipeline {
     internal var diffusionVAEDecoder: DiffusionVideoDecoder?
 
     /// VAE encoder (loaded only for image-to-video)
-    private var vaeEncoder: VideoEncoder?
+    internal var vaeEncoder: VideoEncoder?
 
     /// Audio: dual video/audio transformer (alternative to video-only transformer)
     internal var ltx2Transformer: LTX2Transformer?
@@ -625,7 +625,8 @@ public actor LTXPipeline {
         progressCallback: DownloadProgressCallback? = nil,
         gemmaModelPath: String? = nil,
         tokenizerPath: String? = nil,
-        ltxWeightsPath: String? = nil
+        ltxWeightsPath: String? = nil,
+        skipGemma: Bool = false
     ) async throws {
         LTXDebug.log("Loading models for \(model.displayName)...")
         // Remembered so a later encoder-only reload reads the same weights.
@@ -656,20 +657,27 @@ public actor LTXPipeline {
         // See docs/knowledge/pitfalls/quantized-load-materialised-full-bf16.md.
         let textEncoderAssets = try checkpoint.textEncoder.map { try LTX25TextEncoderAssets(fileURL: $0) }
         let earlyProjectionWeights = textEncoderAssets?.projectionWeights()
-        gemmaEncoder = try await loadGemmaEncoder(
-            checkpoint: checkpoint,
-            source: source,
-            textEncoderAssets: textEncoderAssets,
-            gemmaModelPath: gemmaModelPath,
-            tokenizerPath: tokenizerPath,
-            progressCallback: progressCallback)
-        LTXDebug.log("[TIME] Text encoder load: \(String(format: "%.1f", Date().timeIntervalSince(stepStart)))s")
+        // mioh ROI refine runs from a saved prompt embedding, so the (6 GB) Gemma never loads there.
+        if !skipGemma {
+            gemmaEncoder = try await loadGemmaEncoder(
+                checkpoint: checkpoint,
+                source: source,
+                textEncoderAssets: textEncoderAssets,
+                gemmaModelPath: gemmaModelPath,
+                tokenizerPath: tokenizerPath,
+                progressCallback: progressCallback)
+        }
+        LTXDebug.log("[TIME] Text encoder load:\(String(format: "%.1f", Date().timeIntervalSince(stepStart)))s")
         LTXMemoryManager.logMemoryState("after text encoder (Gemma) load")
 
         // Step 3: Load LTX component weights
         progressCallback?(DownloadProgress(progress: 0.3, message: "Loading \(model.family.displayName) weights..."))
         stepStart = Date()
-        let split = try source.loadComponents(precomputedProjectionWeights: earlyProjectionWeights)
+        // mioh pack: an already-quantized transformer plus the bf16 VAE / connector tensors in one file
+        // (see `exportMiohPack`) — loads at the quantized size instead of reading and converting 46 GB of bf16.
+        let miohPack = try ltxWeightsPath.flatMap { try MiohPack.open(path: $0, expecting: quantization.transformer) }
+        let split = try miohPack.map { LTXWeightLoader.splitUnifiedWeightsDict($0.components) }
+            ?? source.loadComponents(precomputedProjectionWeights: earlyProjectionWeights)
         var transformerWeights = split.transformer
         let vaeWeights = split.vae
         let connectorWeights = split.connector
@@ -690,7 +698,16 @@ public actor LTXPipeline {
 
         stepStart = Date()
         LTXDebug.log("Applying \(transformerWeights.count) transformer weights...")
-        try LTXWeightLoader.applyTransformerWeights(transformerWeights, to: transformer!)
+        if let miohPack {
+            // Swap in QuantizedLinear modules first (their init quantizes the still-lazy random weights, which
+            // are never evaluated), then load the saved quantized parameters over them.
+            let q = quantization.transformer
+            quantize(model: transformer!, groupSize: q.groupSize, bits: q.bits, mode: q.quantizationMode)
+            try transformer!.update(parameters: ModuleParameters.unflattened(miohPack.transformer), verify: .all)
+            evalParametersPerBlock(transformer!)
+        } else {
+            try LTXWeightLoader.applyTransformerWeights(transformerWeights, to: transformer!)
+        }
         LTXVideoProfiler.shared.end("Load Transformer")
         LTXDebug.log("[TIME] Apply transformer weights: \(String(format: "%.1f", Date().timeIntervalSince(stepStart)))s")
 
@@ -708,14 +725,18 @@ public actor LTXPipeline {
         // own per-tensor evaluation. Evaluating everything up front first
         // would fold the whole checkpoint into one combined command buffer,
         // spiking memory to the full bf16 size before quantization even runs.
-        if quantization.mixedPrecision == nil && !quantization.transformer.needsQuantization {
+        if miohPack != nil {
+            // already quantized and evaluated above
+        } else if quantization.mixedPrecision == nil && !quantization.transformer.needsQuantization {
             stepStart = Date()
             evalParametersPerBlock(transformer!)
             LTXDebug.log("[TIME] Eval transformer weights: \(String(format: "%.1f", Date().timeIntervalSince(stepStart)))s")
         }
 
         // Step 3b: Apply on-the-fly quantization if configured
-        if let mixedConfig = quantization.mixedPrecision {
+        if miohPack != nil {
+            // the pack's transformer is stored quantized
+        } else if let mixedConfig = quantization.mixedPrecision {
             stepStart = Date()
             LTXDebug.log("Applying mixed precision: \(mixedConfig.highPrecisionBlocks.count) blocks at \(mixedConfig.highPrecisionBits)-bit, rest at \(mixedConfig.lowPrecisionBits)-bit...")
             progressCallback?(DownloadProgress(progress: 0.6, message: "Applying mixed precision quantization..."))
@@ -1027,13 +1048,14 @@ public actor LTXPipeline {
         videoTextEmbeddings: MLXArray,
         audioTextEmbeddings: MLXArray,
         textMask: MLXArray?,
-        slotLatent: MLXArray? = nil
+        slotLatent: MLXArray? = nil,
+        videoTokenMask: MLXArray? = nil
     ) -> StepVelocity {
         let videoPatchified = patchify(videoLatent).asType(.bfloat16)
 
         // --- Extend the video stream when videoAppendCtx is provided ---
         let extTokensVideo: MLXArray
-        let videoTimestep: MLXArray
+        var videoTimestep: MLXArray
         var keyframeRange: Range<Int>? = nil
         if let ctx = videoAppendCtx {
             var pieces = [videoPatchified]
@@ -1056,6 +1078,15 @@ public actor LTXPipeline {
         } else {
             extTokensVideo = videoPatchified
             videoTimestep = MLXArray([sigma])
+        }
+        // Per-token conditioning (mioh ROI refine): tokens with mask 0 are clean context at timestep 0,
+        // exactly like the trainer's mask condition; only mask-1 tokens carry the schedule's sigma.
+        if let videoTokenMask {
+            let original = videoPatchified.dim(1)
+            let full = MLX.broadcast(videoTimestep.reshaped([1, -1]), to: [1, extTokensVideo.dim(1)])
+            let head = full[0..., 0 ..< original] * videoTokenMask.reshaped([1, original]).asType(full.dtype)
+            videoTimestep = original == extTokensVideo.dim(1)
+                ? head : MLX.concatenated([head, full[0..., original...]], axis: 1)
         }
 
         if let ltx2 = ltx2Transformer, let ap = audioLatentPacked {
