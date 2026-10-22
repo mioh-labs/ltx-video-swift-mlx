@@ -49,21 +49,18 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// The smallest window that holds the crop at its source resolution: a crop of up to 256 source pixels gains
     /// nothing from being drawn at 512, and a 256 window costs about a quarter. Larger crops get a 768 or 1024
     /// window when the pack has its constants (and variable DiT groups that take that many tokens).
-    func windowSide(cropSide: Int) -> Int {
-        windowSides.first { cropSide <= $0 } ?? windowSides.last!
+    func windowSide(cropSide: Int, maximumSide: Int = 512) -> Int {
+        // The 1024 canvas is deliberately opt-in: it measured about 6x slower without a visible gain from this
+        // 256->512-trained LoRA. An explicit LTX_ROI_WINDOW_SIDE remains a developer override.
+        let permitted = windowSides.filter { $0 <= maximumSide }
+        let choices = permitted.isEmpty ? windowSides : permitted
+        return choices.first { cropSide <= $0 } ?? choices.last!
     }
 
     /// RoPE positions depend on the frame rate and the window side, so the constants come per rate and side; the
     /// nearest rate is used. The DiT groups hold one set at a time.
+    /// Cached by the file used, so rates written slightly differently (29.97 / 29.97002997) share one copy.
     private func constants(fps: Double, side: Int) throws -> ROIRefineConstants {
-        let key = "\(side)-\(fps)"
-        if let value = constants[key] {
-            if activeConstants != key {
-                dit.setConstants(context: value["context"], cosine: value["rope_cosine"], sine: value["rope_sine"])
-                activeConstants = key
-            }
-            return value
-        }
         let directory = side == 512
             ? pack.appendingPathComponent("constants") : pack.appendingPathComponent("constants/size-\(side)")
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -79,10 +76,13 @@ public final class ROIRefineSession: @unchecked Sendable {
             FileHandle.standardError.write(Data(
                 "roi-refine: no constants for \(fps) fps, using \(nearest.0)\n".utf8))
         }
-        let value = try ROIRefineConstants(path: nearest.1.path)
-        dit.setConstants(context: value["context"], cosine: value["rope_cosine"], sine: value["rope_sine"])
+        let key = nearest.1.path
+        let value = try constants[key] ?? ROIRefineConstants(path: key)
         constants[key] = value
-        activeConstants = key
+        if activeConstants != key {
+            dit.setConstants(context: value["context"], cosine: value["rope_cosine"], sine: value["rope_sine"])
+            activeConstants = key
+        }
         return value
     }
 
@@ -94,13 +94,13 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// source pixels; it picks the window side (`windowSide`). The result is `outputSide` square (512 or 1024).
     public func refineScene(
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
-        outputSide: Int = 512, seed: UInt64 = 42
+        outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42
     ) async throws -> [Float16] {
         let side = Self.inputSide, plane = side * side
         guard frames > 0, restored.count == frames * 3 * plane, masks.count == frames * plane else {
             throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) frames")
         }
-        let canvas = windowSide(cropSide: cropSide)
+        let canvas = windowSide(cropSide: cropSide, maximumSide: maximumWindowSide)
         let constants = try constants(fps: fps, side: canvas)
         // (frames, 3, 256, 256) -> (frames, canvas, canvas, 3) in -1...1; masks at half the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)
@@ -122,6 +122,11 @@ public final class ROIRefineSession: @unchecked Sendable {
         return result.asArray(Float16.self)
     }
 
+    /// Returns the MLX buffer cache to the system; call between scenes, when no scene array is referenced.
+    public func releaseCache() {
+        Memory.clearCache()
+    }
+
     /// Windows spread evenly with at least `windowOverlap` frames in common, each drawn on its own (seed varies per
     /// window) and linearly cross-faded. Detail is redrawn every window, which shows as a change about once a second.
     private func blendedWindows(video: MLXArray, masks: [Float], maskSide: Int, frames: Int, constants: ROIRefineConstants,
@@ -135,6 +140,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         var sum = MLXArray.zeros([frames, out, out, 3])
         var weight = MLXArray.zeros([frames, 1, 1, 1])
         for (number, start) in starts.enumerated() {
+            Memory.clearCache()   // the previous window's arrays are out of scope now
             let real = min(window, frames - start)
             var clip = video[start ..< start + real]
             if real < window {   // short scene: repeat the last frame, keep only the real ones
@@ -161,7 +167,6 @@ public final class ROIRefineSession: @unchecked Sendable {
             sum[start ..< start + real] = sum[start ..< start + real] + result * w
             weight[start ..< start + real] = weight[start ..< start + real] + w
             MLX.eval(sum, weight)
-            Memory.clearCache()
         }
         return sum / MLX.maximum(weight, 1e-6)
     }
@@ -179,6 +184,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         var done = MLXArray.zeros([frames, out, out, 3])
         var covered = 0
         for (number, start) in starts.enumerated() {
+            Memory.clearCache()   // the previous window's arrays are out of scope now
             let real = min(window, frames - start)
             var clip = video[start ..< start + real]
             let fresh = number == 0 ? 0 : condition
@@ -212,7 +218,6 @@ public final class ROIRefineSession: @unchecked Sendable {
             if from < start + real { done[from ..< start + real] = result[(from - start) ..< real] }
             covered = start + real
             MLX.eval(done)
-            Memory.clearCache()
         }
         return done
     }
@@ -257,14 +262,20 @@ public final class ROIRefineSession: @unchecked Sendable {
     private func refineWindow(clip: MLXArray, tokenMask: [Float], constants: ROIRefineConstants, seed: UInt64)
         async throws -> MLXArray
     {
-        let source = try await pipeline.encodeVideoLatents(frames: clip)
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
-        let latent = try await pipeline.denoiseROI(
-            source: source, tokenMask: tokenMask, shape: shape, constants: constants, dit: dit, seed: seed)
+        let latent: MLXArray
+        do {   // the encoded source is released before the decode
+            let source = try await pipeline.encodeVideoLatents(frames: clip)
+            latent = try await pipeline.denoiseROI(
+                source: source, tokenMask: tokenMask, shape: shape, constants: constants, dit: dit, seed: seed)
+            MLX.eval(latent)
+        }
         let frames = await pipeline.decodeFrames(latent: latent)
         MLX.eval(frames)
-        Memory.clearCache()
+        // No Memory.clearCache() here: source/latent/frames would still be referenced, so nothing would be
+        // released. The window loops clear the cache at the start of the next window, once this one's arrays
+        // are gone.
         return frames
     }
 }

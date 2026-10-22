@@ -210,6 +210,8 @@ struct ROIRefineSceneRequest: Decodable {
     let cropSide: Int?
     /// side of the returned square frames (512 or 1024; default 512)
     let outputSide: Int?
+    /// largest internal LTX canvas (default 512; set 1024 explicitly to permit it)
+    let maximumWindowSide: Int?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -242,8 +244,10 @@ struct ROIRefineServer: AsyncParsableCommand {
                 let output = try await session.refineScene(
                     restored: restored, masks: masks, frames: request.frames, fps: request.fps,
                     aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512,
-                    outputSide: request.outputSide ?? ROIRefineSession.outputSide, seed: request.seed ?? 42)
+                    outputSide: request.outputSide ?? ROIRefineSession.outputSide,
+                    maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
+                session.releaseCache()
                 print(String(format: "ok %.1f", Date().timeIntervalSince(tic)))
             } catch {
                 print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
