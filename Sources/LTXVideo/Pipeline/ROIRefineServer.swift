@@ -12,6 +12,34 @@ import MLXNN
 ///   vae.safetensors                 the checkpoint's vae.* tensors
 ///   constants/fps-<fps>.safetensors one per frame rate (export_ltx23_roi_refine_constants.py --fps), 512 window
 ///   constants/size-<n>/fps-<fps>.safetensors  the same for a smaller window (--size n; needs variable DiT groups)
+///   constants/size-<w>x<h>/fps-<fps>.safetensors for rectangular windows (--width w --height h)
+struct ROIRefineCanvas: Equatable {
+    let width: Int
+    let height: Int
+
+    init(_ side: Int) { width = side; height = side }
+    init(width: Int, height: Int) { self.width = width; self.height = height }
+
+    var directoryName: String? {
+        if width == 512, height == 512 { return nil }
+        if width == height { return "size-\(width)" }
+        return "size-\(width)x\(height)"
+    }
+}
+
+func preferredROIRefineCanvas(
+    squareSide: Int, aspect: Double, availableRectangles: [ROIRefineCanvas], forcedSquare: Bool
+) -> ROIRefineCanvas {
+    guard !forcedSquare, squareSide == 512, aspect.isFinite, aspect > 0 else {
+        return ROIRefineCanvas(squareSide)
+    }
+    guard max(aspect, 1 / aspect) >= 2 else { return ROIRefineCanvas(squareSide) }
+    let rectangle = aspect >= 1
+        ? ROIRefineCanvas(width: 512, height: 256)
+        : ROIRefineCanvas(width: 256, height: 512)
+    return availableRectangles.contains(rectangle) ? rectangle : ROIRefineCanvas(squareSide)
+}
+
 @available(macOS 27.0, *)
 public final class ROIRefineSession: @unchecked Sendable {
     public static let windowFrames = 33
@@ -33,6 +61,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     private var activeConstants = ""
     /// Window sides with constants in the pack (512 always).
     private let windowSides: [Int]
+    private let rectangularCanvases: [ROIRefineCanvas]
+    private let forcedSquareWindow: Bool
 
     public init(pack: URL) async throws {
         self.pack = pack
@@ -41,9 +71,17 @@ public final class ROIRefineSession: @unchecked Sendable {
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         dit = try await CoreAIDiTGroups(directory: pack.appendingPathComponent("blocks"))
         let forced = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_SIDE"].flatMap(Int.init)
+        forcedSquareWindow = forced != nil
         windowSides = forced.map { [$0] } ?? ([256, 384, 512, 768, 1024].filter {
             $0 == 512 || FileManager.default.fileExists(atPath: pack.appendingPathComponent("constants/size-\($0)").path)
         })
+        rectangularCanvases = [
+            ROIRefineCanvas(width: 512, height: 256),
+            ROIRefineCanvas(width: 256, height: 512),
+        ].filter { canvas in
+            FileManager.default.fileExists(
+                atPath: pack.appendingPathComponent("constants/\(canvas.directoryName!)").path)
+        }
     }
 
     /// The smallest window that holds the crop at its source resolution: a crop of up to 256 source pixels gains
@@ -57,12 +95,21 @@ public final class ROIRefineSession: @unchecked Sendable {
         return choices.first { cropSide <= $0 } ?? choices.last!
     }
 
+    /// Use a half-area rectangle only when the source crop is sufficiently elongated that its short side is no
+    /// larger than 256 pixels. This keeps source resolution while halving DiT tokens versus a 512 square.
+    private func windowCanvas(cropSide: Int, aspect: Double, maximumSide: Int) -> ROIRefineCanvas {
+        let side = windowSide(cropSide: cropSide, maximumSide: maximumSide)
+        return preferredROIRefineCanvas(
+            squareSide: side, aspect: aspect, availableRectangles: rectangularCanvases,
+            forcedSquare: forcedSquareWindow)
+    }
+
     /// RoPE positions depend on the frame rate and the window side, so the constants come per rate and side; the
     /// nearest rate is used. The DiT groups hold one set at a time.
     /// Cached by the file used, so rates written slightly differently (29.97 / 29.97002997) share one copy.
-    private func constants(fps: Double, side: Int) throws -> ROIRefineConstants {
-        let directory = side == 512
-            ? pack.appendingPathComponent("constants") : pack.appendingPathComponent("constants/size-\(side)")
+    private func constants(fps: Double, canvas: ROIRefineCanvas) throws -> ROIRefineConstants {
+        let directory = canvas.directoryName.map { pack.appendingPathComponent("constants/\($0)") }
+            ?? pack.appendingPathComponent("constants")
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("fps-") && $0.pathExtension == "safetensors" }
         let rated = files.compactMap { url -> (Double, URL)? in
@@ -100,23 +147,31 @@ public final class ROIRefineSession: @unchecked Sendable {
         guard frames > 0, restored.count == frames * 3 * plane, masks.count == frames * plane else {
             throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) frames")
         }
-        let canvas = windowSide(cropSide: cropSide, maximumSide: maximumWindowSide)
-        let constants = try constants(fps: fps, side: canvas)
-        // (frames, 3, 256, 256) -> (frames, canvas, canvas, 3) in -1...1; masks at half the canvas (token = 16 px)
+        let canvas = windowCanvas(cropSide: cropSide, aspect: aspect, maximumSide: maximumWindowSide)
+        let constants = try constants(fps: fps, canvas: canvas)
+        // (frames, 3, 256, 256) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
+        // the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)
         let shape = AspectCanvas(aspect: aspect)
-        let video = shape.toCanvas(small, canvas: canvas, edges: true).transposed(0, 2, 3, 1) * 2 - 1
-        let maskSide = canvas / 2
-        let canvasMasks = shape.toCanvas(MLXArray(masks, [frames, side, side]), canvas: maskSide, edges: false)
+        let video = shape.toCanvas(
+            small, canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
+        ).transposed(0, 2, 3, 1) * 2 - 1
+        let maskHeight = canvas.height / 2, maskWidth = canvas.width / 2
+        let canvasMasks = shape.toCanvas(
+            MLXArray(masks, [frames, side, side]), canvasHeight: maskHeight, canvasWidth: maskWidth, edges: false)
             .asArray(Float.self)
         MLX.eval(video)
 
         let done = Self.conditionFrames > 0
-            ? try await chainedWindows(video: video, masks: canvasMasks, maskSide: maskSide, frames: frames,
+            ? try await chainedWindows(video: video, masks: canvasMasks, maskHeight: maskHeight,
+                                       maskWidth: maskWidth, frames: frames,
                                        constants: constants, seed: seed)
-            : try await blendedWindows(video: video, masks: canvasMasks, maskSide: maskSide, frames: frames,
+            : try await blendedWindows(video: video, masks: canvasMasks, maskHeight: maskHeight,
+                                       maskWidth: maskWidth, frames: frames,
                                        constants: constants, seed: seed)
-        var result = shape.fromCanvas(done.transposed(0, 3, 1, 2), canvas: canvas, output: outputSide)
+        var result = shape.fromCanvas(
+            done.transposed(0, 3, 1, 2), canvasHeight: canvas.height,
+            canvasWidth: canvas.width, output: outputSide)
         result = MLX.clip(result, min: 0, max: 1).asType(.float16)
         MLX.eval(result)
         return result.asArray(Float16.self)
@@ -129,15 +184,18 @@ public final class ROIRefineSession: @unchecked Sendable {
 
     /// Windows spread evenly with at least `windowOverlap` frames in common, each drawn on its own (seed varies per
     /// window) and linearly cross-faded. Detail is redrawn every window, which shows as a change about once a second.
-    private func blendedWindows(video: MLXArray, masks: [Float], maskSide: Int, frames: Int, constants: ROIRefineConstants,
-                                seed: UInt64) async throws -> MLXArray {
-        let window = Self.windowFrames, out = video.dim(1)
+    private func blendedWindows(
+        video: MLXArray, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        constants: ROIRefineConstants, seed: UInt64
+    ) async throws -> MLXArray {
+        let window = Self.windowFrames
+        let output = ROIRefineCanvas(width: video.dim(2), height: video.dim(1))
         var starts = [0]
         if frames > window {
             let count = (frames - Self.windowOverlap + window - Self.windowOverlap - 1) / (window - Self.windowOverlap)
             starts = (0 ..< count).map { Int((Double($0) * Double(frames - window) / Double(count - 1)).rounded()) }
         }
-        var sum = MLXArray.zeros([frames, out, out, 3])
+        var sum = MLXArray.zeros([frames, output.height, output.width, 3])
         var weight = MLXArray.zeros([frames, 1, 1, 1])
         for (number, start) in starts.enumerated() {
             Memory.clearCache()   // the previous window's arrays are out of scope now
@@ -146,7 +204,8 @@ public final class ROIRefineSession: @unchecked Sendable {
             if real < window {   // short scene: repeat the last frame, keep only the real ones
                 clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
             }
-            let tokens = Self.tokenMask(masks: masks, side: maskSide, frames: start ..< start + real)
+            let tokens = Self.tokenMask(
+                masks: masks, height: maskHeight, width: maskWidth, frames: start ..< start + real)
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
                 result = try await refineWindow(
@@ -174,14 +233,18 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// Windows step by `windowFrames - conditionFrames`: each later window starts from the frames the previous one
     /// already drew, given as kept (clean) tokens, so it continues that detail instead of drawing new detail. All
     /// windows share one noise seed. The last window is aligned to the scene's end; its extra overlap cross-fades.
-    private func chainedWindows(video: MLXArray, masks: [Float], maskSide: Int, frames: Int, constants: ROIRefineConstants,
-                                seed: UInt64) async throws -> MLXArray {
-        let window = Self.windowFrames, out = video.dim(1), condition = Self.conditionFrames
+    private func chainedWindows(
+        video: MLXArray, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        constants: ROIRefineConstants, seed: UInt64
+    ) async throws -> MLXArray {
+        let window = Self.windowFrames
+        let output = ROIRefineCanvas(width: video.dim(2), height: video.dim(1))
+        let condition = Self.conditionFrames
         let keptLatents = (condition - 1) / 8 + 1
         let step = window - condition
         var starts = [0]
         while starts.last! + window < frames { starts.append(min(starts.last! + step, frames - window)) }
-        var done = MLXArray.zeros([frames, out, out, 3])
+        var done = MLXArray.zeros([frames, output.height, output.width, 3])
         var covered = 0
         for (number, start) in starts.enumerated() {
             Memory.clearCache()   // the previous window's arrays are out of scope now
@@ -194,7 +257,8 @@ public final class ROIRefineSession: @unchecked Sendable {
             if real < window {   // short scene: repeat the last frame, keep only the real ones
                 clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
             }
-            var tokens = Self.tokenMask(masks: masks, side: maskSide, frames: start ..< start + real)
+            var tokens = Self.tokenMask(
+                masks: masks, height: maskHeight, width: maskWidth, frames: start ..< start + real)
             if fresh > 0 {
                 let perLatent = tokens.count / ((window - 1) / 8 + 1)
                 for index in 0 ..< keptLatents * perLatent { tokens[index] = 0 }
@@ -224,8 +288,9 @@ public final class ROIRefineSession: @unchecked Sendable {
 
     /// The trainer's mask condition on the window: union of the mosaic over its frames, grown one token (32 px at
     /// the canvas, 16 px in these half-size masks), a token is generated unless more than half of it lies outside.
-    static func tokenMask(masks: [Float], side: Int, frames: Range<Int>) -> [Float] {
-        let plane = side * side, grow = 16, cell = 16, grid = side / cell
+    static func tokenMask(masks: [Float], height: Int, width: Int, frames: Range<Int>) -> [Float] {
+        let plane = height * width, grow = 16, cell = 16
+        let gridHeight = height / cell, gridWidth = width / cell
         var union = [Bool](repeating: false, count: plane)
         for frame in frames {
             let base = frame * plane
@@ -233,25 +298,25 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         func dilate(_ input: [Bool], horizontal: Bool) -> [Bool] {
             var output = [Bool](repeating: false, count: plane)
-            for y in 0 ..< side {
-                for x in 0 ..< side where input[y * side + x] {
+            for y in 0 ..< height {
+                for x in 0 ..< width where input[y * width + x] {
                     for d in -grow ... grow {
                         let (yy, xx) = horizontal ? (y, x + d) : (y + d, x)
-                        if yy >= 0, yy < side, xx >= 0, xx < side { output[yy * side + xx] = true }
+                        if yy >= 0, yy < height, xx >= 0, xx < width { output[yy * width + xx] = true }
                     }
                 }
             }
             return output
         }
         let grown = dilate(dilate(union, horizontal: true), horizontal: false)
-        var draw = [Float](repeating: 0, count: grid * grid)
-        for gy in 0 ..< grid {
-            for gx in 0 ..< grid {
+        var draw = [Float](repeating: 0, count: gridHeight * gridWidth)
+        for gy in 0 ..< gridHeight {
+            for gx in 0 ..< gridWidth {
                 var inside = 0
                 for y in gy * cell ..< (gy + 1) * cell {
-                    for x in gx * cell ..< (gx + 1) * cell where grown[y * side + x] { inside += 1 }
+                    for x in gx * cell ..< (gx + 1) * cell where grown[y * width + x] { inside += 1 }
                 }
-                draw[gy * grid + gx] = inside * 2 >= cell * cell ? 1 : 0
+                draw[gy * gridWidth + gx] = inside * 2 >= cell * cell ? 1 : 0
             }
         }
         let latentFrames = (windowFrames - 1) / 8 + 1
@@ -289,27 +354,40 @@ struct AspectCanvas {
         self.aspect = aspect.isFinite && aspect > 0 && abs(aspect - 1) > 0.02 ? aspect : 1
     }
 
-    /// The content's (rows, columns) span and offset in a canvas of `side`.
-    private func content(_ side: Int) -> (rows: (Int, Int), columns: (Int, Int)) {
-        let short = max(8, min(side, Int((Double(side) / max(aspect, 1 / aspect)).rounded())))
-        let span = (short, (side - short) / 2), full = (side, 0)
-        return aspect >= 1 ? (span, full) : (full, span)
+    /// The largest rectangle with the source aspect that fits in the canvas. Each tuple is (length, offset).
+    private func content(height: Int, width: Int) -> (rows: (Int, Int), columns: (Int, Int)) {
+        let canvasAspect = Double(width) / Double(height)
+        if aspect >= canvasAspect {
+            let rows = max(8, min(height, Int((Double(width) / aspect).rounded())))
+            return ((rows, (height - rows) / 2), (width, 0))
+        }
+        let columns = max(8, min(width, Int((Double(height) * aspect).rounded())))
+        return ((height, 0), (columns, (width - columns) / 2))
     }
 
-    /// (frames, ..., n, n) -> (frames, ..., side, side). Outside the content the edge rows / columns repeat
+    /// (frames, ..., n, n) -> (frames, ..., height, width). Outside the content the edge rows / columns repeat
     /// (`edges`) or are zero.
-    func toCanvas(_ x: MLXArray, canvas side: Int, edges: Bool) -> MLXArray {
-        let n = x.dim(-1), span = content(side)
-        let rows = Self.resample(from: n, into: side, span: span.rows, edges: edges)
-        let columns = Self.resample(from: n, into: side, span: span.columns, edges: edges)
+    func toCanvas(_ x: MLXArray, canvasHeight: Int, canvasWidth: Int, edges: Bool) -> MLXArray {
+        let n = x.dim(-1), span = content(height: canvasHeight, width: canvasWidth)
+        let rows = Self.resample(from: n, into: canvasHeight, span: span.rows, edges: edges)
+        let columns = Self.resample(from: n, into: canvasWidth, span: span.columns, edges: edges)
         return MLX.matmul(MLX.matmul(rows, x), columns.transposed())
     }
 
-    /// (frames, ..., side, side) canvas -> (frames, ..., output, output) square crop.
-    func fromCanvas(_ x: MLXArray, canvas side: Int, output: Int) -> MLXArray {
-        let span = content(side)
-        let rows = Self.crop(side, span: span.rows, output: output)
-        let columns = Self.crop(side, span: span.columns, output: output)
+    /// Rectangular canvas -> square crop.
+    func fromCanvas(_ x: MLXArray, canvasHeight: Int, canvasWidth: Int, output: Int) -> MLXArray {
+        fromCanvas(
+            x, canvasHeight: canvasHeight, canvasWidth: canvasWidth,
+            outputHeight: output, outputWidth: output)
+    }
+
+    /// Rectangular canvas -> requested output dimensions.
+    func fromCanvas(
+        _ x: MLXArray, canvasHeight: Int, canvasWidth: Int, outputHeight: Int, outputWidth: Int
+    ) -> MLXArray {
+        let span = content(height: canvasHeight, width: canvasWidth)
+        let rows = Self.crop(canvasHeight, span: span.rows, output: outputHeight)
+        let columns = Self.crop(canvasWidth, span: span.columns, output: outputWidth)
         return MLX.matmul(MLX.matmul(rows, x), columns.transposed())
     }
 
