@@ -259,7 +259,8 @@ class SpatialUpscaler: Module {
 
 // MARK: - Upscaler Weight Loading
 
-/// Load SpatialUpscaler from safetensors file with proper weight format conversion
+/// Load SpatialUpscaler from either a PyTorch-layout checkpoint or an
+/// MLX-converted split-model checkpoint.
 ///
 /// Handles:
 /// - Conv3d weights: PyTorch (O, I, D, H, W) → MLX (O, D, H, W, I)
@@ -273,9 +274,31 @@ func loadSpatialUpscaler(from weightsPath: String) throws -> SpatialUpscaler {
 
     let rawWeights = try MLX.loadArrays(url: URL(fileURLWithPath: weightsPath))
 
-    // Detect mid_channels from weight shape
+    // Split-model checkpoints namespace every tensor with the component name.
+    // Older standalone checkpoints do not, so accept both forms.
+    let componentPrefixes = [
+        "spatial_upscaler_x2_v1_1.",
+        "spatial_upscaler_x1_5_v1_0.",
+    ]
+
+    func normalizedKey(_ key: String) -> String {
+        var result = key
+        for prefix in componentPrefixes where result.hasPrefix(prefix) {
+            result.removeFirst(prefix.count)
+            break
+        }
+        // Python uses nn.Sequential (index 0); Swift uses a named conv.
+        if result.hasPrefix("upsampler.0.") {
+            result = result.replacingOccurrences(of: "upsampler.0.", with: "upsampler.conv.")
+        }
+        return result
+    }
+
+    // Detect mid_channels from weight shape, including namespaced checkpoints.
     var midChannels = 1024
-    if let sampleWeight = rawWeights["res_blocks.0.conv1.weight"] {
+    if let sampleWeight = rawWeights.first(where: {
+        normalizedKey($0.key) == "res_blocks.0.conv1.weight"
+    })?.value {
         midChannels = sampleWeight.dim(0)
         LTXDebug.log("Detected mid_channels: \(midChannels)")
     }
@@ -283,33 +306,57 @@ func loadSpatialUpscaler(from weightsPath: String) throws -> SpatialUpscaler {
     // Create model
     let upscaler = SpatialUpscaler(inChannels: 128, midChannels: midChannels, numBlocksPerStage: 4)
 
-    // Sanitize weights: transpose conv weights from PyTorch to MLX format
+    let declaredParams = Dictionary(uniqueKeysWithValues: upscaler.parameters().flattened())
+
+    // Normalize names and layout. MLX-converted checkpoints are already
+    // (O, D, H, W, I)/(O, H, W, I); only transpose when the resulting shape
+    // exactly matches the model's declared parameter shape.
     var sanitized: [(String, MLXArray)] = []
 
     for (key, value) in rawWeights {
-        var newKey = key
+        let newKey = normalizedKey(key)
         var newValue = value
-
-        // Python uses nn.Sequential (index 0); Swift uses named "conv" attribute
-        if newKey.hasPrefix("upsampler.0.") {
-            newKey = newKey.replacingOccurrences(of: "upsampler.0.", with: "upsampler.conv.")
-        }
-
-        // Conv3d weights (5D): PyTorch (O, I, D, H, W) → MLX (O, D, H, W, I)
-        if newKey.contains("conv") && newKey.hasSuffix(".weight") && value.ndim == 5 {
-            newValue = value.transposed(0, 2, 3, 4, 1)
-        }
-        // Conv2d weights (4D): PyTorch (O, I, H, W) → MLX (O, H, W, I)
-        else if newKey.contains("conv") && newKey.hasSuffix(".weight") && value.ndim == 4 {
-            newValue = value.transposed(0, 2, 3, 1)
-        }
 
         // Skip blur_down_kernel (it's a fixed constant, not a learnable parameter)
         if newKey.contains("blur_down") {
             continue
         }
 
+        guard let expected = declaredParams[newKey] else {
+            // Metadata or fixed buffers may legitimately be absent from the
+            // Swift module, but never silently accept an unknown learned tensor.
+            throw SpatialUpscalerError.unknownWeight(key)
+        }
+
+        if newValue.shape != expected.shape {
+            if value.ndim == 5 {
+                let transposed = value.transposed(0, 2, 3, 4, 1)
+                if transposed.shape == expected.shape {
+                    newValue = transposed
+                }
+            } else if value.ndim == 4 {
+                let transposed = value.transposed(0, 2, 3, 1)
+                if transposed.shape == expected.shape {
+                    newValue = transposed
+                }
+            }
+        }
+
+        guard newValue.shape == expected.shape else {
+            throw SpatialUpscalerError.shapeMismatch(
+                key: key,
+                checkpoint: newValue.shape,
+                model: expected.shape
+            )
+        }
+
         sanitized.append((newKey, newValue))
+    }
+
+    let loadedKeys = Set(sanitized.map(\.0))
+    let missingKeys = Set(declaredParams.keys).subtracting(loadedKeys).sorted()
+    guard missingKeys.isEmpty else {
+        throw SpatialUpscalerError.missingWeights(missingKeys)
     }
 
     // Cast all weights to float32 (safetensors may be bfloat16)
@@ -352,6 +399,23 @@ func loadSpatialUpscaler(from weightsPath: String) throws -> SpatialUpscaler {
     }
 
     return upscaler
+}
+
+private enum SpatialUpscalerError: LocalizedError {
+    case unknownWeight(String)
+    case missingWeights([String])
+    case shapeMismatch(key: String, checkpoint: [Int], model: [Int])
+
+    var errorDescription: String? {
+        switch self {
+        case .unknownWeight(let key):
+            return "Spatial upscaler checkpoint contains unknown weight: \(key)"
+        case .missingWeights(let keys):
+            return "Spatial upscaler checkpoint is missing weights: \(keys.joined(separator: ", "))"
+        case .shapeMismatch(let key, let checkpoint, let model):
+            return "Spatial upscaler weight shape mismatch for \(key): checkpoint=\(checkpoint), model=\(model)"
+        }
+    }
 }
 
 // MARK: - Upsample Latents Helper

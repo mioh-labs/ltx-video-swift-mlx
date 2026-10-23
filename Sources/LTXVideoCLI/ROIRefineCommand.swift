@@ -156,6 +156,9 @@ struct ROIRefineCoreAI: AsyncParsableCommand {
     @Option(name: .long, help: "Video VAE weights (.safetensors with the checkpoint's vae.* tensors)")
     var vae: String
 
+    @Option(name: .long, help: "Optional LTX-2.3 latent spatial upscaler: encode at half size, then refine at full size")
+    var spatialUpscaler: String?
+
     @Option(name: .long, help: "Width") var width: Int = 512
     @Option(name: .long, help: "Height") var height: Int = 512
     @Option(name: .long, help: "Frames (8n+1)") var frames: Int = 33
@@ -182,7 +185,7 @@ struct ROIRefineCoreAI: AsyncParsableCommand {
         let batchStart = Date()
         try await pipeline.generateROIRefineCoreAI(
             jobs: list, groupsDirectory: groups, constantsPath: constants, width: width, height: height,
-            numFrames: frames, fps: fps
+            numFrames: frames, fps: fps, spatialUpscalerPath: spatialUpscaler
         ) { index, t in
             print(String(format: "%@  %.1fs (encode %.1f, denoise %.1f, decode %.1f, export %.1f)",
                          list[index].outputPath, t.total, t.encode, t.denoise, t.decode, t.export))
@@ -247,8 +250,12 @@ struct ROIRefineServer: AsyncParsableCommand {
                     outputSide: request.outputSide ?? ROIRefineSession.outputSide,
                     maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
+                let timing = session.lastSceneTiming
                 session.releaseCache()
-                print(String(format: "ok %.1f", Date().timeIntervalSince(tic)))
+                print(String(format:
+                    "ok %.1f prepare=%.1f encode=%.1f denoise=%.1f decode=%.1f compose=%.1f windows=%d refined=%d",
+                    Date().timeIntervalSince(tic), timing.prepare, timing.encode, timing.denoise,
+                    timing.decode, timing.compose, timing.windows, timing.refinedWindows))
             } catch {
                 print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
             }

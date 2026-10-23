@@ -1,5 +1,10 @@
 # Directory Update Log
 
+## 2026-10-24
+
+* **Creation**: [Conv VAE temporal tiles overlap by 8(n-1)+1 pixel frames](/docs/knowledge/pitfalls/vae-temporal-tile-overlap-frame-count.md)
+  — an ROI Refine latent-window trial exposed a 180-frame request returning 164 frames; corrected the causal overlap formula and pinned it with a unit test.
+
 ## 2026-09-06 (2)
 
 * **Correction**: a `/code-review` gap sweep on PR #89 (already merged) found
@@ -522,3 +527,9 @@
   [May 2026 AdaLN investigation](/docs/knowledge/investigations/crossmodal-adaln-sigma-swap-2026-05.md),
   the [July 2026 campaign record](/docs/knowledge/investigations/lipdub-segmentation-asks-2026-07.md)
   and the [lip-sync diagnosis playbook](/docs/knowledge/playbooks/lipsync-offset-diagnosis.md).
+- 2026-10-24: ROI refine speed trial (180-frame scene, pack v5, M5 Pro). Native channels-last MLX Conv3D in the
+  VAE was slower than the decomposed path (165 s vs 138 s; encode 32 vs 24 s, decode 34 vs 24 s) at identical
+  output (63.9 dB vs the old binary), so it was removed again. Preferring the Neural Engine
+  for the Core AI DiT groups (LTX_ROI_COREAI_COMPUTE=ane) specialised fine but ran at GPU speed (157 vs 165 s), i.e.
+  the groups do not run on the ANE; DiT and VAE share the GPU, so overlapping them would not help. The temporal
+  VAE tiling (tile 8, overlap 1) is speed- and output-neutral.

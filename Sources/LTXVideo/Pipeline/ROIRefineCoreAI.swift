@@ -6,6 +6,10 @@ import Foundation
 @preconcurrency import MLX
 import MLXNN
 
+func validROIRefineLayerGroups(_ groups: [[Int]]) -> Bool {
+    !groups.contains(where: { $0.isEmpty }) && groups.flatMap { $0 } == Array(0..<48)
+}
+
 /// The 12 four-block Core AI groups written by scripts/apple/export_ltx23_dit_block_coreai.py (LoRA baked in,
 /// int8 weights). Each group maps the hidden states x (T x 4096) to the next group's x; the other inputs are the
 /// same for every group within a denoising step.
@@ -15,9 +19,14 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let function: InferenceFunction
         let saltName: String
         let saltWidth: Int
+        /// Exported with --context-kv: takes context_key / context_value for its blocks instead of the context
+        /// and the prompt modulation.
+        let contextKV: Bool
+        /// context_key / context_value per denoising step, (blocks, S, 4096) float16; empty without contextKV.
+        var keyValues: [(key: NDArray, value: NDArray)] = []
     }
 
-    private let groups: [Group]
+    private var groups: [Group]
     /// Inputs that never change within a run (prompt context, RoPE), converted once.
     private var constant: [String: NDArray] = [:]
 
@@ -33,9 +42,25 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let assets = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "aimodel" && $0.lastPathComponent.hasPrefix("group") }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard assets.count == 12 else {
-            throw LTXError.invalidConfiguration("expected 12 Core AI DiT groups in \(directory.path), found \(assets.count)")
+        guard !assets.isEmpty else {
+            throw LTXError.invalidConfiguration("no Core AI DiT groups in \(directory.path)")
         }
+        let layerGroups = try assets.map { asset -> [Int] in
+            let report = try JSONSerialization.jsonObject(
+                with: Data(contentsOf: URL(fileURLWithPath: asset.path + ".json"))) as? [String: Any] ?? [:]
+            guard let layers = report["layers"] as? [Int] else {
+                throw LTXError.invalidConfiguration("\(asset.lastPathComponent).json lacks layers")
+            }
+            return layers
+        }
+        guard validROIRefineLayerGroups(layerGroups) else {
+            throw LTXError.invalidConfiguration(
+                "Core AI DiT groups must cover layers 0...47 exactly once in order: \(layerGroups)")
+        }
+        let requestedCompute = ProcessInfo.processInfo.environment["LTX_ROI_COREAI_COMPUTE"]?.lowercased()
+        let compute: ComputeUnitKind = requestedCompute == "ane" || requestedCompute == "neuralengine"
+            ? .neuralEngine : .gpu
+        let specialization = SpecializationOptions(preferredComputeUnitKind: compute)
         var groups: [Group] = []
         for asset in assets {
             let report = try JSONSerialization.jsonObject(
@@ -44,20 +69,42 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                 throw LTXError.invalidConfiguration("\(asset.lastPathComponent).json lacks saltInput / saltWidth")
             }
             let model = try await AIModel.specialize(
-                contentsOf: asset, options: SpecializationOptions(preferredComputeUnitKind: .gpu),
+                contentsOf: asset, options: specialization,
                 cache: .default, cachePolicy: .default)
             guard let function = try model.loadFunction(named: "main") else {
                 throw LTXError.invalidConfiguration("\(asset.lastPathComponent) has no main function")
             }
-            groups.append(Group(function: function, saltName: saltName, saltWidth: saltWidth))
+            groups.append(Group(function: function, saltName: saltName, saltWidth: saltWidth,
+                                contextKV: report["contextKV"] as? Bool ?? false))
+        }
+        // The prompt and the sigma schedule are fixed, so each block's text cross-attention keys/values per step
+        // come precomputed (scripts/apple/export_ltx23_roi_refine_context_kv.py) and are converted once here.
+        if groups.contains(where: \.contextKV) {
+            // Read each group's slice straight from the file into its NDArray: loading the whole 2.4 GB file as
+            // MLX arrays first kept it two to three times in memory at the peak.
+            let file = directory.deletingLastPathComponent().appendingPathComponent("context-kv.safetensors")
+            let reader = try SafetensorsFloat16Reader(url: file)
+            var step = 0
+            while reader.has("key_\(step)"), reader.has("value_\(step)") {
+                for index in groups.indices where groups[index].contextKV {
+                    let layers = layerGroups[index]
+                    groups[index].keyValues.append((
+                        try reader.rows("key_\(step)", from: layers[0], count: layers.count),
+                        try reader.rows("value_\(step)", from: layers[0], count: layers.count)))
+                }
+                step += 1
+            }
+            guard step > 0 else { throw LTXError.invalidConfiguration("\(file.path) holds no key_0/value_0") }
         }
         self.groups = groups
+        LTXDebug.log(
+            "[roi-refine-coreai] preferred=\(compute) allowed=\(specialization.allowedComputeUnitKinds)")
     }
 
     /// All 48 blocks. Inputs are float32 MLX arrays: x (T, 4096), modulation (2, 9, 4096), rowSelect (T, 2),
     /// promptModulation (2, 4096), context (S, 4096), cosine / sine (32, T, 64).
     func callAsFunction(
-        x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray
+        x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int
     ) async throws -> MLXArray {
         guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
         // The step's shared inputs are built once and reused by all 12 groups, and each group's output NDArray is
@@ -72,6 +119,15 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let prepared = Date()
         for group in groups {
             var inputs = shared
+            if group.contextKV {
+                guard group.keyValues.indices.contains(step) else {
+                    throw LTXError.invalidConfiguration("no precomputed context keys/values for step \(step)")
+                }
+                inputs["context"] = nil
+                inputs["prompt_modulation"] = nil
+                inputs["context_key"] = group.keyValues[step].key
+                inputs["context_value"] = group.keyValues[step].value
+            }
             inputs["x"] = hidden
             inputs[group.saltName] = NDArray(scalars: [Float](repeating: 0, count: group.saltWidth),
                                              shape: [group.saltWidth])
@@ -95,6 +151,50 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     }
 }
 
+/// Float16 tensors of a .safetensors file read slice by slice along their first dimension.
+@available(macOS 27.0, *)
+struct SafetensorsFloat16Reader {
+    private let handle: FileHandle
+    private let dataStart: UInt64
+    private let entries: [String: (shape: [Int], offset: UInt64)]
+
+    init(url: URL) throws {
+        handle = try FileHandle(forReadingFrom: url)
+        guard let sizeData = try handle.read(upToCount: 8), sizeData.count == 8 else {
+            throw LTXError.invalidConfiguration("\(url.lastPathComponent) is not a safetensors file")
+        }
+        let headerSize = sizeData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        guard let headerData = try handle.read(upToCount: Int(headerSize)),
+            let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
+        else { throw LTXError.invalidConfiguration("\(url.lastPathComponent) has an unreadable header") }
+        var entries: [String: (shape: [Int], offset: UInt64)] = [:]
+        for (name, value) in header where name != "__metadata__" {
+            guard let info = value as? [String: Any], info["dtype"] as? String == "F16",
+                let shape = info["shape"] as? [Int], let offsets = info["data_offsets"] as? [Int]
+            else { continue }
+            entries[name] = (shape, UInt64(offsets[0]))
+        }
+        self.entries = entries
+        dataStart = 8 + headerSize
+    }
+
+    func has(_ name: String) -> Bool { entries[name] != nil }
+
+    /// `count` rows of the first dimension, starting at `first`, as a Float16 NDArray.
+    func rows(_ name: String, from first: Int, count: Int) throws -> NDArray {
+        guard let entry = entries[name], first + count <= entry.shape[0] else {
+            throw LTXError.invalidConfiguration("context keys/values lack \(name)[\(first) ..< \(first + count)]")
+        }
+        let row = entry.shape.dropFirst().reduce(1, *)
+        try handle.seek(toOffset: dataStart + entry.offset + UInt64(first * row * 2))
+        guard let data = try handle.read(upToCount: count * row * 2), data.count == count * row * 2 else {
+            throw LTXError.invalidConfiguration("context keys/values \(name) are truncated")
+        }
+        let scalars = data.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
+        return NDArray(scalars: scalars, shape: [count] + Array(entry.shape.dropFirst()))
+    }
+}
+
 /// Everything outside the DiT blocks, precomputed for one window geometry and sigma schedule by
 /// scripts/apple/export_ltx23_roi_refine_constants.py.
 struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
@@ -114,6 +214,15 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
 }
 
 extension LTXPipeline {
+    /// VAE normalization statistics used by the latent spatial upscaler.
+    func roiRefineLatentStatistics() throws -> (mean: MLXArray, standardDeviation: MLXArray) {
+        guard let decoder = vaeDecoder else {
+            throw LTXError.modelNotLoaded("VAE decoder")
+        }
+        MLX.eval(decoder.meanOfMeans, decoder.stdOfMeans)
+        return (decoder.meanOfMeans, decoder.stdOfMeans)
+    }
+
 
     /// Load only the video VAE (encoder + decoder) from a file holding the checkpoint's `vae.*` tensors.
     public func loadVideoVAEOnly(path: String) throws {
@@ -160,7 +269,7 @@ extension LTXPipeline {
             let x = MLX.matmul(latent, patchWeight.transposed()) + patchBias
             let hidden = try await dit(
                 x: x, modulation: constants["modulation_\(step)"], rowSelect: rowSelect,
-                promptModulation: constants["prompt_modulation_\(step)"])
+                promptModulation: constants["prompt_modulation_\(step)"], step: step)
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             let mean = hidden.mean(axis: -1, keepDims: true)
@@ -183,19 +292,38 @@ extension LTXPipeline {
         height: Int,
         numFrames: Int,
         fps: Double,
+        spatialUpscalerPath: String? = nil,
         onWindowDone: (@Sendable (Int, ROIRefineTiming) -> Void)? = nil
     ) async throws {
         Memory.cacheLimit = 2 << 30
         let constants = try ROIRefineConstants(path: constantsPath)
         let dit = try await CoreAIDiTGroups(directory: URL(fileURLWithPath: groupsDirectory))
         dit.setConstants(context: constants["context"], cosine: constants["rope_cosine"], sine: constants["rope_sine"])
+        let upscaler = try spatialUpscalerPath.map(loadSpatialUpscaler(from:))
+        guard upscaler == nil || (width.isMultiple(of: 2) && height.isMultiple(of: 2)) else {
+            throw LTXError.invalidConfiguration("latent spatial upscaling requires even width and height")
+        }
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: numFrames, height: height, width: width)
         for (index, job) in jobs.enumerated() {
             var mark = Date()
             func lap() -> Double { let now = Date(); defer { mark = now }; return now.timeIntervalSince(mark) }
-            let source = try await encodeVideo(
-                path: job.sourceVideoPath, width: width, height: height, numFrames: numFrames)
+            let source: MLXArray
+            if let upscaler, let decoder = vaeDecoder {
+                let low = try await encodeVideo(
+                    path: job.sourceVideoPath, width: width / 2, height: height / 2, numFrames: numFrames)
+                source = upsampleLatents(
+                    low, upscaler: upscaler, latentMean: decoder.meanOfMeans, latentStd: decoder.stdOfMeans)
+                MLX.eval(source)
+            } else {
+                source = try await encodeVideo(
+                    path: job.sourceVideoPath, width: width, height: height, numFrames: numFrames)
+            }
+            guard source.shape == [shape.batch, shape.channels, shape.frames, shape.height, shape.width] else {
+                throw LTXError.invalidConfiguration(
+                    "spatial upscaler produced \(source.shape), expected "
+                    + "[\(shape.batch), \(shape.channels), \(shape.frames), \(shape.height), \(shape.width)]")
+            }
             let encodeTime = lap()
             let latent = try await denoiseROI(
                 source: source, tokenMask: job.tokenMask, shape: shape, constants: constants, dit: dit,

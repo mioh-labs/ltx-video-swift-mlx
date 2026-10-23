@@ -420,8 +420,10 @@ private func decodeWithTemporalTiling(
     let totalLatentFrames = input.dim(2)
     let stride = tileSize - overlap
 
-    // Pixel overlap = 8 * overlap (each latent frame expands to ~8 pixels)
-    let pixelOverlap = 8 * overlap
+    // A latent clip of N frames decodes to 8 * (N - 1) + 1 pixel frames. Two tiles whose latent ranges
+    // overlap by one slot therefore share exactly one pixel frame, not eight; every additional latent slot adds
+    // eight more. Using `8 * overlap` silently shortened a 24-latent / 185-frame decode to 169 frames.
+    let pixelOverlap = vaeTemporalPixelOverlap(overlap)
 
     var decodedChunks: [MLXArray] = []  // Each is (B, C, F_chunk, H, W)
     var chunkIdx = 0
@@ -461,32 +463,35 @@ private func decodeWithTemporalTiling(
         blendWeights = nil
     }
 
-    // Blend overlapping regions with linear interpolation
+    // Blend every boundary independently, then concatenate once. The former
+    // growing `result = concatenate(result, next)` chain repeatedly copied an
+    // ever-larger temporal prefix and serialized the graph. MLX can schedule
+    // these independent blends together on the GPU before the one final join.
     LTXDebug.log("Blending \(decodedChunks.count) temporal tiles (pixel overlap=\(pixelOverlap))")
-    var result = decodedChunks[0]
-
-    for i in 1..<decodedChunks.count {
-        let next = decodedChunks[i]
-        let resultFrames = result.dim(2)
-        let nextFrames = next.dim(2)
-
-        if let weights = blendWeights, pixelOverlap < resultFrames && pixelOverlap < nextFrames {
-            // Extract overlap regions
-            let resultOverlap = result[0..., 0..., (resultFrames - pixelOverlap)..., 0..., 0...]
-            let nextOverlap = next[0..., 0..., 0..<pixelOverlap, 0..., 0...]
-
-            // Blend: linear interpolation
-            let blended = resultOverlap * (1 - weights) + nextOverlap * weights
-
-            // Concatenate: result[:-overlap] + blended + next[overlap:]
-            let resultPart = result[0..., 0..., 0..<(resultFrames - pixelOverlap), 0..., 0...]
-            let nextPart = next[0..., 0..., pixelOverlap..., 0..., 0...]
-            result = MLX.concatenated([resultPart, blended, nextPart], axis: 2)
-        } else {
-            // No overlap — just concatenate
-            result = MLX.concatenated([result, next], axis: 2)
+    var parts: [MLXArray] = []
+    parts.reserveCapacity(decodedChunks.count * 2 - 1)
+    for i in decodedChunks.indices {
+        let chunk = decodedChunks[i]
+        let frames = chunk.dim(2)
+        let hasLeadingBlend = i > 0 && blendWeights != nil && pixelOverlap < frames
+        let hasTrailingBlend = i + 1 < decodedChunks.count
+            && blendWeights != nil && pixelOverlap < frames
+        let bodyStart = hasLeadingBlend ? pixelOverlap : 0
+        let bodyEnd = hasTrailingBlend ? frames - pixelOverlap : frames
+        if bodyStart < bodyEnd {
+            parts.append(chunk[0..., 0..., bodyStart..<bodyEnd, 0..., 0...])
+        }
+        if i + 1 < decodedChunks.count,
+           let weights = blendWeights,
+           pixelOverlap < frames,
+           pixelOverlap < decodedChunks[i + 1].dim(2)
+        {
+            let left = chunk[0..., 0..., (frames - pixelOverlap)..<frames, 0..., 0...]
+            let right = decodedChunks[i + 1][0..., 0..., 0..<pixelOverlap, 0..., 0...]
+            parts.append(left * (1 - weights) + right * weights)
         }
     }
+    let result = MLX.concatenated(parts, axis: 2)
     eval(result)  // Single eval after all blending
 
     LTXDebug.log("VAE tiled output: \(result.shape)")
@@ -497,4 +502,9 @@ private func decodeWithTemporalTiling(
     frames = frames.transposed(1, 2, 3, 0)  // (C, F, H, W) -> (F, H, W, C)
 
     return frames
+}
+
+/// Pixel-frame intersection of two causal VAE tiles that share `latentFrames` latent slots.
+func vaeTemporalPixelOverlap(_ latentFrames: Int) -> Int {
+    latentFrames > 0 ? 8 * (latentFrames - 1) + 1 : 0
 }

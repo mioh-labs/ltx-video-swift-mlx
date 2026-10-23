@@ -3,6 +3,18 @@ import Testing
 
 @Suite("ROI Refine rectangular canvas")
 struct ROIRefineCanvasTests {
+    @Test("DiT groups may vary in size but must cover all 48 layers")
+    func ditGroupCoverage() {
+        #expect(validROIRefineLayerGroups(stride(from: 0, to: 48, by: 8).map {
+            Array($0..<($0 + 8))
+        }))
+        #expect(validROIRefineLayerGroups(stride(from: 0, to: 48, by: 4).map {
+            Array($0..<($0 + 4))
+        }))
+        #expect(!validROIRefineLayerGroups([Array(0..<8), Array(9..<48)]))
+        #expect(!validROIRefineLayerGroups([Array(0..<47)]))
+    }
+
     private let rectangles = [
         ROIRefineCanvas(width: 512, height: 256),
         ROIRefineCanvas(width: 256, height: 512),
