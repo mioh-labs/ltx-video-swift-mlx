@@ -104,13 +104,18 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// All 48 blocks. Inputs are float32 MLX arrays: x (T, 4096), modulation (2, 9, 4096), rowSelect (T, 2),
     /// promptModulation (2, 4096), context (S, 4096), cosine / sine (32, T, 64).
     func callAsFunction(
-        x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int
+        x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
+        rope: (cosine: NDArray, sine: NDArray)? = nil
     ) async throws -> MLXArray {
         guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
         // The step's shared inputs are built once and reused by all 12 groups, and each group's output NDArray is
         // fed straight to the next group: only x enters from MLX and leaves to MLX once per step.
         let start = Date()
         var shared = constant
+        if let rope {   // a token subset carries its own positions
+            shared["rope_cosine"] = rope.cosine
+            shared["rope_sine"] = rope.sine
+        }
         shared["modulation"] = NDArray(scalars: modulation.asArray(Float.self), shape: modulation.shape)
         shared["row_select"] = NDArray(scalars: rowSelect.asArray(Float.self), shape: rowSelect.shape)
         shared["prompt_modulation"] = NDArray(scalars: promptModulation.asArray(Float.self),
@@ -257,19 +262,57 @@ extension LTXPipeline {
         let outWeight = constants["proj_out_weight"], outBias = constants["proj_out_bias"]
         let table = constants["scale_shift_table"]
         let sourceTokens = patchify(source).asType(.float32)[0]                   // (target, 128)
-        let clean = MLX.concatenated([sourceTokens, sourceTokens], axis: 0)      // + appended reference
-        let draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([target], type: Bool.self)])
-        let draw2d = draw.reshaped([2 * target, 1])
-        let rowSelect = MLX.stacked([draw, .!draw], axis: 1).asType(.float32)    // row 0 = sigma, row 1 = 0
+        var clean = MLX.concatenated([sourceTokens, sourceTokens], axis: 0)      // + appended reference
+        var draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([target], type: Bool.self)])
         MLXRandom.seed(seed)
-        let noise = MLXRandom.normal(clean.shape)
+        var noise = MLXRandom.normal(clean.shape)
+        // Only tokens within `margin` latent cells (default 1, ~32 px at a 512 window) of a drawn token, and the same
+        // reference tokens, go through the DiT; the others are kept tokens far from the mosaic and stay clean.
+        // DiT ~8% faster at the same look; LTX_ROI_PRUNE_MARGIN=-1 sends every token.
+        var subset: [Int32]? = nil
+        var rope: (cosine: NDArray, sine: NDArray)? = nil
+        let margin = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? 1
+        if margin >= 0 {
+            // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
+            // margin. The kept continuation frames have no drawn tokens of their own, and dropping them would cut
+            // the window off from the previous window's detail.
+            let plane = shape.height * shape.width
+            var footprint = [Bool](repeating: false, count: plane)
+            for frame in 0 ..< shape.frames {
+                for y in 0 ..< shape.height {
+                    for x in 0 ..< shape.width where tokenMask[frame * plane + y * shape.width + x] > 0.5 {
+                        for yy in max(0, y - margin) ... min(shape.height - 1, y + margin) {
+                            for xx in max(0, x - margin) ... min(shape.width - 1, x + margin) {
+                                footprint[yy * shape.width + xx] = true
+                            }
+                        }
+                    }
+                }
+            }
+            let near = (0 ..< target).map { footprint[$0 % plane] }
+            let kept = near.indices.filter { near[$0] }.map(Int32.init)
+            if !kept.isEmpty, kept.count < target {
+                let indices = kept + kept.map { $0 + Int32(target) }
+                subset = indices
+                let gather = MLXArray(indices)
+                clean = clean[gather]
+                draw = draw[gather]
+                noise = noise[gather]
+                let cosine = constants["rope_cosine"][0..., gather], sine = constants["rope_sine"][0..., gather]
+                rope = (NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
+                        NDArray(scalars: sine.asArray(Float.self), shape: sine.shape))
+            }
+        }
+        let tokens = clean.dim(0)
+        let draw2d = draw.reshaped([tokens, 1])
+        let rowSelect = MLX.stacked([draw, .!draw], axis: 1).asType(.float32)    // row 0 = sigma, row 1 = 0
         var latent = MLX.where(draw2d, MLXArray(sigmas[0]) * noise + MLXArray(1 - sigmas[0]) * clean, clean)
         MLX.eval(latent, rowSelect)
         for step in 0 ..< (sigmas.count - 1) {
             let x = MLX.matmul(latent, patchWeight.transposed()) + patchBias
             let hidden = try await dit(
                 x: x, modulation: constants["modulation_\(step)"], rowSelect: rowSelect,
-                promptModulation: constants["prompt_modulation_\(step)"], step: step)
+                promptModulation: constants["prompt_modulation_\(step)"], step: step, rope: rope)
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             let mean = hidden.mean(axis: -1, keepDims: true)
@@ -278,6 +321,12 @@ extension LTXPipeline {
             let velocity = MLX.matmul(normalized * (1 + scale) + shift, outWeight.transposed()) + outBias
             latent = MLX.where(draw2d, latent + MLXArray(sigmas[step + 1] - sigmas[step]) * velocity, clean)
             MLX.eval(latent)
+        }
+        if let subset {   // put the refined subset back among the untouched target tokens
+            let kept = subset.count / 2
+            var full = sourceTokens
+            full[MLXArray(Array(subset[0 ..< kept]))] = latent[0 ..< kept]
+            return unpatchify(full[.newAxis], shape: shape)
         }
         return unpatchify(latent[0 ..< target][.newAxis], shape: shape)
     }

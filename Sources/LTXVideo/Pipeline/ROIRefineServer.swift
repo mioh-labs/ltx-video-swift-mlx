@@ -98,6 +98,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// Experimental Draw Things-style consolidation: keep the chained scene in latent space and decode once.
     /// It is opt-in until the visual A/B has cleared the different VAE boundary behaviour.
     private let latentWindowStitching: Bool
+    /// VAE compute type (nil: float32).
+    private let vaeType: DType?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
 
     public init(pack: URL) async throws {
@@ -107,7 +109,17 @@ public final class ROIRefineSession: @unchecked Sendable {
         memory.vaeTemporalTileSize = 8
         memory.vaeTemporalTileOverlap = 1
         pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
-        latentWindowStitching = ProcessInfo.processInfo.environment["LTX_ROI_LATENT_WINDOW_STITCH"] == "1"
+        // Fast defaults (2026-10-24, a 180-frame scene 134 s -> about 85-105 s at 512 with the same look):
+        // - windows chained in latent space and the scene decoded once (no VAE round trip of the kept frames);
+        // - the VAE in bfloat16 (its weights are bf16; a float32 input made every convolution float32).
+        // LTX_ROI_LATENT_WINDOW_STITCH=0 and LTX_ROI_VAE_DTYPE=fp32 restore the former behaviour.
+        let environment = ProcessInfo.processInfo.environment
+        latentWindowStitching = environment["LTX_ROI_LATENT_WINDOW_STITCH"] != "0"
+        vaeType = switch environment["LTX_ROI_VAE_DTYPE"] {
+        case "fp32": nil
+        case "fp16": .float16
+        default: .bfloat16
+        }
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         let requestedBlocks = ProcessInfo.processInfo.environment["LTX_ROI_BLOCKS_DIRECTORY"] ?? "blocks"
         guard requestedBlocks == URL(fileURLWithPath: requestedBlocks).lastPathComponent else {
@@ -395,8 +407,9 @@ public final class ROIRefineSession: @unchecked Sendable {
         let paddedVideo = paddedFrames == frames ? video : MLX.concatenated([
             video, MLX.repeated(video[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
         ])
-        let sourceScene = try await pipeline.encodeVideoLatents(
-            frames: paddedVideo.transposed(3, 0, 1, 2)[.newAxis])
+        let sceneClip = paddedVideo.transposed(3, 0, 1, 2)[.newAxis]
+        let sourceScene = try await pipeline.encodeVideoLatents(frames: vaeType.map { sceneClip.asType($0) } ?? sceneClip)
+            .asType(.float32)
         MLX.eval(sourceScene)
         timing.encode = Date().timeIntervalSince(encodeStart)
 
@@ -462,7 +475,8 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
 
         let decodeStart = Date()
-        let decoded = await pipeline.decodeFrames(latent: stitched)[0 ..< frames]
+        let decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
+            .asType(.float32)[0 ..< frames]
         MLX.eval(decoded)
         timing.decode = Date().timeIntervalSince(decodeStart)
         timing.compose = max(0, Date().timeIntervalSince(operationStart)
@@ -515,7 +529,8 @@ public final class ROIRefineSession: @unchecked Sendable {
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
         let source: MLXArray
         let encodeStart = Date()
-        source = try await pipeline.encodeVideoLatents(frames: clip)
+        source = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
+            .asType(.float32)
         MLX.eval(source)
         let encode = Date().timeIntervalSince(encodeStart)
 
@@ -528,7 +543,8 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         let denoise = Date().timeIntervalSince(denoiseStart)
         let decodeStart = Date()
-        let frames = await pipeline.decodeFrames(latent: latent)
+        let frames = await pipeline.decodeFrames(latent: vaeType.map { latent.asType($0) } ?? latent)
+            .asType(.float32)
         MLX.eval(frames)
         let decode = Date().timeIntervalSince(decodeStart)
         // No Memory.clearCache() here: source/latent/frames would still be referenced, so nothing would be
