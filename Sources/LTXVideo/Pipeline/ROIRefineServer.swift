@@ -128,7 +128,9 @@ public final class ROIRefineSession: @unchecked Sendable {
         dit = try await CoreAIDiTGroups(directory: pack.appendingPathComponent(requestedBlocks))
         let forced = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_SIDE"].flatMap(Int.init)
         forcedSquareWindow = forced != nil
-        windowSides = forced.map { [$0] } ?? ([256, 384, 512, 768, 1024].filter {
+        // No 256 window: Core AI keeps a specialisation per token count and re-specialises (10-15 s per call)
+        // once a session cycles through more than about four window shapes, so small crops share the 384 window.
+        windowSides = forced.map { [$0] } ?? ([384, 512, 768, 1024].filter {
             $0 == 512 || FileManager.default.fileExists(atPath: pack.appendingPathComponent("constants/size-\($0)").path)
         })
         rectangularCanvases = [
@@ -140,14 +142,14 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
     }
 
-    /// The smallest window that holds the crop at its source resolution: a crop of up to 256 source pixels gains
-    /// nothing from being drawn at 512, and a 256 window costs about a quarter. Larger crops get a 768 or 1024
-    /// window when the pack has its constants (and variable DiT groups that take that many tokens).
+    /// The smallest window that holds the crop at its source resolution: a crop of up to 384 source pixels gains
+    /// nothing from being drawn at 512, and a 384 window costs about half. Larger crops get a 768 or 1024 window
+    /// when the pack has its constants (and variable DiT groups that take that many tokens).
     func windowSide(cropSide: Int, maximumSide: Int = 512) -> Int {
         // The 1024 canvas is deliberately opt-in: it measured about 6x slower without a visible gain from this
         // 256->512-trained LoRA. An explicit LTX_ROI_WINDOW_SIDE remains a developer override.
         let permitted = windowSides.filter { $0 <= maximumSide }
-        let choices = permitted.isEmpty ? windowSides : permitted
+        let choices = permitted.isEmpty ? [windowSides[0]] : permitted   // a cap below 384 means the smallest
         return choices.first { cropSide <= $0 } ?? choices.last!
     }
 
