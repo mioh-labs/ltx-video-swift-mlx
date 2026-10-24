@@ -266,12 +266,13 @@ extension LTXPipeline {
         var draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([target], type: Bool.self)])
         MLXRandom.seed(seed)
         var noise = MLXRandom.normal(clean.shape)
-        // Only tokens within `margin` latent cells (default 1, ~32 px at a 512 window) of a drawn token, and the same
-        // reference tokens, go through the DiT; the others are kept tokens far from the mosaic and stay clean.
-        // DiT ~8% faster at the same look; LTX_ROI_PRUNE_MARGIN=-1 sends every token.
+        // Opt-in (LTX_ROI_PRUNE_MARGIN=k): only tokens within k latent cells of a drawn token, and the same reference
+        // tokens, go through the DiT; the others are kept tokens far from the mosaic and stay clean. DiT ~8% faster,
+        // but off by default: Core AI holds ~2.5 GB more for every token count it meets, and a long export with
+        // pruning grew the server past 60 GB until the GPU command buffers failed.
         var subset: [Int32]? = nil
         var rope: (cosine: NDArray, sine: NDArray)? = nil
-        let margin = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? 1
+        let margin = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1
         if margin >= 0 {
             // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
             // margin. The kept continuation frames have no drawn tokens of their own, and dropping them would cut
@@ -288,6 +289,27 @@ extension LTXPipeline {
                         }
                     }
                 }
+            }
+            // Core AI keeps a specialised graph (and its buffers) for every token count it sees, so a count that
+            // changed with every window grew the server past 60 GB over a long export. The footprint is rounded up
+            // to a multiple of `bucket` cells by growing it ring by ring: at most plane / bucket distinct counts.
+            let bucket = 32
+            var count = footprint.filter { $0 }.count
+            let wanted = min(plane, (count + bucket - 1) / bucket * bucket)
+            while count < wanted {
+                var ring: [Int] = []
+                for cell in 0 ..< plane where !footprint[cell] {
+                    let y = cell / shape.width, x = cell % shape.width
+                    let touches = [(y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)].contains { yy, xx in
+                        yy >= 0 && yy < shape.height && xx >= 0 && xx < shape.width && footprint[yy * shape.width + xx]
+                    }
+                    if touches { ring.append(cell) }
+                }
+                if ring.isEmpty {   // nothing adjacent (empty footprint): take any free cells
+                    ring = (0 ..< plane).filter { !footprint[$0] }
+                }
+                for cell in ring.prefix(wanted - count) { footprint[cell] = true }
+                count = footprint.filter { $0 }.count
             }
             let near = (0 ..< target).map { footprint[$0 % plane] }
             let kept = near.indices.filter { near[$0] }.map(Int32.init)
