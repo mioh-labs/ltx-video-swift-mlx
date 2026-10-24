@@ -205,11 +205,68 @@ struct SafetensorsFloat16Reader {
 struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
     let sigmas: [Float]
     let arrays: [String: MLXArray]
+    /// Each step's row in the exported file, which indexes its precomputed context keys/values.
+    let exportedRows: [Int]
 
     init(path: String) throws {
         arrays = try loadArrays(url: URL(fileURLWithPath: path))
         guard let sigmas = arrays["sigmas"] else { throw LTXError.invalidConfiguration("\(path) has no sigmas") }
         self.sigmas = sigmas.asArray(Float.self)
+        exportedRows = Array(0 ..< (self.sigmas.count - 1))
+    }
+
+    private init(sigmas: [Float], arrays: [String: MLXArray], exportedRows: [Int]) {
+        self.sigmas = sigmas
+        self.arrays = arrays
+        self.exportedRows = exportedRows
+    }
+
+    /// Distilled schedules by step count (the terminal 0 left out). 1-3 are the stage-2 refine schedule and
+    /// its subsets; 4-8 are the tail of the 8-step distilled schedule, so they start from more noise.
+    static let distilledSchedules: [Int: [Float]] = [
+        1: [0.909375],
+        2: [0.909375, 0.421875],
+        3: [0.909375, 0.725, 0.421875],
+        4: [0.975, 0.909375, 0.725, 0.421875],
+        5: [0.98125, 0.975, 0.909375, 0.725, 0.421875],
+        6: [0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
+        7: [0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
+        8: [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
+    ]
+    static let defaultSteps = 2
+
+    /// The constants re-indexed for a `steps`-step schedule. Constants exported with every distilled sigma
+    /// (--sigmas 1,0.99375,...,0.421875,0) serve any step count; older ones only their own schedule, which a
+    /// nil `steps` keeps (a nil on all-sigma constants means `defaultSteps`).
+    func scheduled(steps: Int?) throws -> ROIRefineConstants {
+        let wanted: [Float]
+        if let steps {
+            guard let schedule = Self.distilledSchedules[steps] else {
+                throw LTXError.invalidConfiguration("ROI refine steps must be 1...8, got \(steps)")
+            }
+            wanted = schedule
+        } else if sigmas.count == 9, let schedule = Self.distilledSchedules[Self.defaultSteps] {
+            wanted = schedule
+        } else {
+            return self
+        }
+        if Array(sigmas.dropLast()) == wanted { return self }
+        let rows = try wanted.map { sigma -> Int in
+            guard let row = sigmas.dropLast().firstIndex(of: sigma) else {
+                throw LTXError.invalidConfiguration(
+                    "these ROI refine constants have no sigma \(sigma); re-export them with every distilled sigma")
+            }
+            return row
+        }
+        var remapped = arrays.filter { key, _ in
+            !["modulation_", "prompt_modulation_", "embedding_"].contains { key.hasPrefix($0) }
+        }
+        for (step, row) in rows.enumerated() {
+            for name in ["modulation", "prompt_modulation", "embedding"] {
+                remapped["\(name)_\(step)"] = arrays["\(name)_\(row)"]
+            }
+        }
+        return ROIRefineConstants(sigmas: wanted + [0], arrays: remapped, exportedRows: rows)
     }
 
     subscript(_ name: String) -> MLXArray {
@@ -334,7 +391,7 @@ extension LTXPipeline {
             let x = MLX.matmul(latent, patchWeight.transposed()) + patchBias
             let hidden = try await dit(
                 x: x, modulation: constants["modulation_\(step)"], rowSelect: rowSelect,
-                promptModulation: constants["prompt_modulation_\(step)"], step: step, rope: rope)
+                promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step], rope: rope)
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             let mean = hidden.mean(axis: -1, keepDims: true)

@@ -197,7 +197,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// source pixels; it picks the window side (`windowSide`). The result is `outputSide` square (512 or 1024).
     public func refineScene(
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
-        outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42
+        outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42,
+        steps: Int? = nil
     ) async throws -> [Float16] {
         let totalStart = Date()
         let prepareStart = totalStart
@@ -206,7 +207,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) frames")
         }
         let canvas = windowCanvas(cropSide: cropSide, aspect: aspect, maximumSide: maximumWindowSide)
-        let constants = try constants(fps: fps, canvas: canvas)
+        let constants = try constants(fps: fps, canvas: canvas).scheduled(steps: steps)
         // (frames, 3, 256, 256) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
         // the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)

@@ -215,6 +215,8 @@ struct ROIRefineSceneRequest: Decodable {
     let outputSide: Int?
     /// largest internal LTX canvas (default 512; set 1024 explicitly to permit it)
     let maximumWindowSide: Int?
+    /// denoising steps, 1...8 (default 2; needs constants exported with every distilled sigma)
+    let steps: Int?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -248,7 +250,8 @@ struct ROIRefineServer: AsyncParsableCommand {
                     restored: restored, masks: masks, frames: request.frames, fps: request.fps,
                     aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512,
                     outputSide: request.outputSide ?? ROIRefineSession.outputSide,
-                    maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42)
+                    maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42,
+                    steps: request.steps)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
                 let timing = session.lastSceneTiming
                 session.releaseCache()
