@@ -797,13 +797,15 @@ public actor LTXPipeline {
     public func loadTextEncoderModels(
         progressCallback: DownloadProgressCallback? = nil,
         gemmaModelPath: String? = nil,
-        tokenizerPath: String? = nil
+        tokenizerPath: String? = nil,
+        ltxWeightsPath: String? = nil
     ) async throws {
         LTXDebug.log("Loading text encoder models for \(model.displayName)...")
         var stepStart = Date()
 
         progressCallback?(DownloadProgress(progress: 0.1, message: "Resolving checkpoint..."))
-        let checkpoint = try await resolveCheckpoint(progressCallback: progressCallback)
+        let checkpoint = try await resolveCheckpoint(
+            overrideTransformerPath: ltxWeightsPath, progressCallback: progressCallback)
         let source = LTXCheckpointSource(model: model, paths: checkpoint)
         // See loadModels(): pull the projections out before the Gemma load
         // rather than reading `textEncoderAssets` again afterward, so the
@@ -3830,6 +3832,12 @@ AESTHETIC QUALITY (in addition to the above, without breaking the objective capt
         public let std: Float
     }
 
+    public struct PromptEmbeddingSummary: Sendable {
+        public let shape: [Int]
+        public let mean: Float
+        public let std: Float
+    }
+
     /// Encode a text prompt without generating video
     ///
     /// Runs the full text encoding pipeline: tokenize → Gemma → feature extractor → connector.
@@ -3874,6 +3882,19 @@ AESTHETIC QUALITY (in addition to the above, without breaking the objective capt
             mean: mean,
             std: std
         )
+    }
+
+    /// Encode and persist the exact fixed prompt consumed by mioh's Core AI ROI restoration pack.
+    /// Keeping this in LTXVideo guarantees the cache uses the same tokenizer, Gemma hidden states,
+    /// feature extractor and connector as inference; the prompt text is stored as safetensors metadata.
+    @discardableResult
+    public func savePromptEmbedding(_ prompt: String, to path: String) async throws -> PromptEmbeddingSummary {
+        let result = try await encodeText(prompt)
+        try save(
+            arrays: ["embeddings": result.embeddings, "mask": result.mask],
+            metadata: ["prompt": result.prompt],
+            url: URL(fileURLWithPath: path))
+        return PromptEmbeddingSummary(shape: result.embeddings.shape, mean: result.mean, std: result.std)
     }
 
     // MARK: - Vocoder selection

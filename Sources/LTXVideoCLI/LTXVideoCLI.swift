@@ -11,7 +11,7 @@ struct LTXVideoCLI: AsyncParsableCommand {
         commandName: "ltx-video",
         abstract: "LTX-2 video generation on Mac with MLX (LTX-2.3 and LTX-2.5)",
         version: "0.4.2",
-        subcommands: [Generate.self, Retake.self, ROIRefine.self, ROIRefineCoreAI.self, ROIRefineServer.self, ExportMiohPack.self, LipDub.self, Upscale.self, Interpolate.self, Profile.self, ExportQuantized.self, Download.self, Train.self, TrainingControl.self, Models.self, Info.self],
+        subcommands: [Generate.self, Retake.self, ROIRefine.self, ExportROIPromptEmbedding.self, ROIRefineCoreAI.self, ROIRefineServer.self, ExportMiohPack.self, LipDub.self, Upscale.self, Interpolate.self, Profile.self, ExportQuantized.self, Download.self, Train.self, TrainingControl.self, Models.self, Info.self],
         defaultSubcommand: Info.self
     )
 }

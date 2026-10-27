@@ -98,6 +98,35 @@ struct ROIRefine: AsyncParsableCommand {
     }
 }
 
+/// Build the fixed prompt cache for a Core AI ROI pack without loading the 22B DiT or video VAE.
+/// This is intentionally separate from `roi-refine`: a changed training caption must produce a
+/// changed prompt embedding and all constants must then be regenerated from that file.
+struct ExportROIPromptEmbedding: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "export-roi-prompt",
+        abstract: "Encode one ROI restoration prompt with Gemma + the LTX connector only"
+    )
+
+    @Option(name: .long, help: "Prompt, exactly as used by training") var prompt: String
+    @Option(name: .shortAndLong, help: "Output .safetensors") var output: String
+    @Option(name: .long, help: "Local Sulphur/LTX-2.3 unified checkpoint") var ltxWeights: String
+    @Option(name: .long, help: "Local Gemma 3 model directory") var gemmaPath: String?
+    @Option(name: .long, help: "Tokenizer directory (defaults to --gemma-path)") var tokenizerPath: String?
+
+    mutating func run() async throws {
+        let pipeline = LTXPipeline(model: .distilled)
+        let printer = DownloadProgressPrinter()
+        try await pipeline.loadTextEncoderModels(
+            progressCallback: { printer.report($0) },
+            gemmaModelPath: gemmaPath,
+            tokenizerPath: tokenizerPath,
+            ltxWeightsPath: ltxWeights)
+        let result = try await pipeline.savePromptEmbedding(prompt, to: output)
+        print(String(format: "wrote %@ shape=%@ mean=%.6f std=%.6f", output,
+                     String(describing: result.shape), result.mean, result.std))
+    }
+}
+
 struct ExportMiohPack: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "export-mioh-pack",
@@ -198,9 +227,10 @@ struct ROIRefineCoreAI: AsyncParsableCommand {
 
 /// One scene request on the server's stdin (one JSON object per line).
 struct ROIRefineSceneRequest: Decodable {
-    /// raw Float16, frames x 3 x 256 x 256 planar RGB in 0...1
+    /// raw Float16, frames x 3 x S x S planar RGB in 0...1 (S = 256 for the BasicVSR++ crop; any square side, such
+    /// as the canvas side for a structure-guide pack's original crop)
     let restored: String
-    /// raw Float32, frames x 256 x 256
+    /// raw Float32, frames x M x M (M = 256)
     let masks: String
     let frames: Int
     let fps: Double
@@ -217,6 +247,9 @@ struct ROIRefineSceneRequest: Decodable {
     let maximumWindowSide: Int?
     /// denoising steps, 1...8 (default 2; needs constants exported with every distilled sigma)
     let steps: Int?
+    /// raw Float16 like `restored`: the BasicVSR++ crop for a structure-only guide pack. With it, `restored` holds
+    /// the original mosaic crop and the server derives the low-passed reference from this one.
+    let structureGuide: String?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -246,19 +279,26 @@ struct ROIRefineServer: AsyncParsableCommand {
                 let maskData = try Data(contentsOf: URL(fileURLWithPath: request.masks))
                 let restored: [Float16] = restoredData.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
                 let masks: [Float] = maskData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let guide: [Float16]? = try request.structureGuide.map { path in
+                    try Data(contentsOf: URL(fileURLWithPath: path))
+                        .withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
+                }
                 let output = try await session.refineScene(
                     restored: restored, masks: masks, frames: request.frames, fps: request.fps,
                     aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512,
                     outputSide: request.outputSide ?? ROIRefineSession.outputSide,
                     maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42,
-                    steps: request.steps)
+                    steps: request.steps, structureGuide: guide)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
                 let timing = session.lastSceneTiming
                 session.releaseCache()
                 print(String(format:
                     "ok %.1f prepare=%.1f encode=%.1f denoise=%.1f decode=%.1f compose=%.1f windows=%d refined=%d",
                     Date().timeIntervalSince(tic), timing.prepare, timing.encode, timing.denoise,
-                    timing.decode, timing.compose, timing.windows, timing.refinedWindows))
+                    timing.decode, timing.compose, timing.windows, timing.refinedWindows)
+                    + " guide=\(guide == nil ? "off" : "on")"
+                    + " cfg=\(ROIRefineGuidance.current.cfg) stg=\(ROIRefineGuidance.current.stg)"
+                    + " rescale=\(ROIRefineGuidance.current.rescale)")
             } catch {
                 print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
             }

@@ -10,6 +10,76 @@ func validROIRefineLayerGroups(_ groups: [[Int]]) -> Bool {
     !groups.contains(where: { $0.isEmpty }) && groups.flatMap { $0 } == Array(0..<48)
 }
 
+/// Correlate the initial diffusion noise along latent time without reducing its
+/// spatial variance.  Unlike RGB temporal filtering this happens before the
+/// DiT draws texture, so it gives neighbouring latent frames the same texture
+/// seed instead of averaging already-rendered detail away.
+func roiTemporalNoise(
+    _ independent: MLXArray, frames: Int, height: Int, width: Int, correlation: Float
+) -> MLXArray {
+    let rho = max(0, min(0.99, correlation))
+    guard rho > 0, frames > 1 else { return independent }
+    let plane = height * width
+    let target = frames * plane
+    precondition(independent.dim(0) == 2 * target)
+    let channels = independent.dim(1)
+    let source = independent[0 ..< target].reshaped([frames, plane, channels])
+    let innovation = sqrt(max(0, 1 - rho * rho))
+    var timeline: [MLXArray] = [source[0 ..< 1]]
+    timeline.reserveCapacity(frames)
+    for frame in 1 ..< frames {
+        timeline.append(timeline[frame - 1] * rho + source[frame ..< frame + 1] * innovation)
+    }
+    let correlated = MLX.concatenated(timeline, axis: 0).reshaped([target, channels])
+    return MLX.concatenated([correlated, independent[target ..< 2 * target]], axis: 0)
+}
+
+/// Classifier-free and spatio-temporal guidance for the ROI refine, as the ltx-trainer validation sampler uses them
+/// (MultiModalGuider: cfg 3, stg 1 on every block, rescale 0.7 there). Off by default (cfg 1, stg 0, rescale 0):
+/// CFG doubles the DiT work per step and needs constants with context_negative, STG adds another pass and needs
+/// DiT groups exported with --self-attn-skip-input. LTX_ROI_CFG_SCALE / LTX_ROI_STG_SCALE /
+/// LTX_ROI_GUIDANCE_RESCALE set them.
+public struct ROIRefineGuidance: Equatable, Sendable {
+    public var cfg: Float = 1
+    public var stg: Float = 0
+    public var rescale: Float = 0
+
+    public var isActive: Bool { cfg != 1 || stg != 0 }
+
+    public static let current: ROIRefineGuidance = {
+        let environment = ProcessInfo.processInfo.environment
+        var guidance = ROIRefineGuidance()
+        if let value = environment["LTX_ROI_CFG_SCALE"].flatMap(Float.init) { guidance.cfg = value }
+        if let value = environment["LTX_ROI_STG_SCALE"].flatMap(Float.init) { guidance.stg = value }
+        if let value = environment["LTX_ROI_GUIDANCE_RESCALE"].flatMap(Float.init) {
+            guidance.rescale = max(0, min(1, value))
+        }
+        return guidance
+    }()
+}
+
+/// Immutable hand-off of one window from a scene-wide noise timeline into the
+/// pipeline actor. MLXArray does not declare Sendable; this value is read-only.
+struct ROIRefineInitialNoise: @unchecked Sendable {
+    let array: MLXArray
+}
+
+/// One window's denoising state between steps (`prepareROIDenoise` / `roiDenoiseStep` / `finishROIDenoise`), so
+/// windows that share latent slots can be advanced in lockstep and averaged after every step.
+@available(macOS 27.0, *)
+struct ROIDenoiseWindow: @unchecked Sendable {
+    let shape: VideoLatentShape
+    let sourceTokens: MLXArray
+    let clean: MLXArray
+    /// (tokens, 1) Bool: drawn tokens (the appended reference is never drawn)
+    let draw2d: MLXArray
+    let rowSelect: MLXArray
+    let subset: [Int32]?
+    let rope: (cosine: NDArray, sine: NDArray)?
+    /// (tokens, 128): the target tokens followed by the reference tokens
+    var latent: MLXArray
+}
+
 /// The 12 four-block Core AI groups written by scripts/apple/export_ltx23_dit_block_coreai.py (LoRA baked in,
 /// int8 weights). Each group maps the hidden states x (T x 4096) to the next group's x; the other inputs are the
 /// same for every group within a denoising step.
@@ -24,18 +94,44 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let contextKV: Bool
         /// context_key / context_value per denoising step, (blocks, S, 4096) float16; empty without contextKV.
         var keyValues: [(key: NDArray, value: NDArray)] = []
+        /// Exported with --self-attn-skip-input: takes self_attn_skip (shape [1]); 1 is the STG perturbation.
+        var selfAttentionSkip = false
+        /// The layers that perturbation reaches (--stg-blocks; all of the group's layers if not given).
+        var selfAttentionSkipLayers: [Int] = []
     }
+
+    /// Layers the STG pass perturbs, as ltx-trainer's stg_blocks (default [28]); LTX_ROI_STG_BLOCKS overrides.
+    static let stgBlocks: Set<Int> = {
+        let value = ProcessInfo.processInfo.environment["LTX_ROI_STG_BLOCKS"] ?? "28"
+        return Set(value.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+    }()
+    private var layerGroups: [[Int]] = []
 
     private var groups: [Group]
     /// Inputs that never change within a run (prompt context, RoPE), converted once.
     private var constant: [String: NDArray] = [:]
+    /// The negative prompt's context for CFG (constants' context_negative), when the constants hold one.
+    private var negativeContext: NDArray?
 
-    func setConstants(context: MLXArray, cosine: MLXArray, sine: MLXArray) {
+    /// Whether the groups perturb exactly `stgBlocks` in the STG pass: each group holding an STG block takes the
+    /// self_attn_skip input and its perturbed layers are precisely its STG blocks.
+    var supportsSelfAttentionSkip: Bool {
+        !Self.stgBlocks.isEmpty && zip(groups, layerGroups).allSatisfy { group, layers in
+            let wanted = Set(layers).intersection(Self.stgBlocks)
+            return wanted.isEmpty || (group.selfAttentionSkip && Set(group.selfAttentionSkipLayers) == wanted)
+        }
+    }
+    var hasNegativeContext: Bool { negativeContext != nil }
+
+    func setConstants(context: MLXArray, cosine: MLXArray, sine: MLXArray, negativeContext: MLXArray? = nil) {
         constant = [
             "context": NDArray(scalars: context.asArray(Float.self), shape: context.shape),
             "rope_cosine": NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
             "rope_sine": NDArray(scalars: sine.asArray(Float.self), shape: sine.shape),
         ]
+        self.negativeContext = negativeContext.map {
+            NDArray(scalars: $0.asArray(Float.self), shape: $0.shape)
+        }
     }
 
     init(directory: URL) async throws {
@@ -74,8 +170,13 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             guard let function = try model.loadFunction(named: "main") else {
                 throw LTXError.invalidConfiguration("\(asset.lastPathComponent) has no main function")
             }
+            let skip = report["selfAttentionSkipInput"] as? Bool ?? false
             groups.append(Group(function: function, saltName: saltName, saltWidth: saltWidth,
-                                contextKV: report["contextKV"] as? Bool ?? false))
+                                contextKV: report["contextKV"] as? Bool ?? false,
+                                selfAttentionSkip: skip,
+                                selfAttentionSkipLayers: skip
+                                    ? (report["selfAttentionSkipLayers"] as? [Int] ?? report["layers"] as? [Int] ?? [])
+                                    : []))
         }
         // The prompt and the sigma schedule are fixed, so each block's text cross-attention keys/values per step
         // come precomputed (scripts/apple/export_ltx23_roi_refine_context_kv.py) and are converted once here.
@@ -97,17 +198,30 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             guard step > 0 else { throw LTXError.invalidConfiguration("\(file.path) holds no key_0/value_0") }
         }
         self.groups = groups
+        self.layerGroups = layerGroups
         LTXDebug.log(
             "[roi-refine-coreai] preferred=\(compute) allowed=\(specialization.allowedComputeUnitKinds)")
     }
 
     /// All 48 blocks. Inputs are float32 MLX arrays: x (T, 4096), modulation (2, 9, 4096), rowSelect (T, 2),
     /// promptModulation (2, 4096), context (S, 4096), cosine / sine (32, T, 64).
+    /// `negative` runs the blocks on the negative prompt's context (CFG); `skipSelfAttention` the STG pass.
     func callAsFunction(
         x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
-        rope: (cosine: NDArray, sine: NDArray)? = nil
+        rope: (cosine: NDArray, sine: NDArray)? = nil, negative: Bool = false, skipSelfAttention: Bool = false
     ) async throws -> MLXArray {
         guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
+        if negative, negativeContext == nil {
+            throw LTXError.invalidConfiguration("CFG needs constants exported with --negative-prompt-embedding")
+        }
+        if negative, groups.contains(where: \.contextKV) {
+            throw LTXError.invalidConfiguration("CFG needs DiT groups that take the context (not --context-kv)")
+        }
+        if skipSelfAttention, !supportsSelfAttentionSkip {
+            throw LTXError.invalidConfiguration(
+                "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
+                + "--stg-blocks covering exactly those blocks")
+        }
         // The step's shared inputs are built once and reused by all 12 groups, and each group's output NDArray is
         // fed straight to the next group: only x enters from MLX and leaves to MLX once per step.
         let start = Date()
@@ -120,9 +234,59 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         shared["row_select"] = NDArray(scalars: rowSelect.asArray(Float.self), shape: rowSelect.shape)
         shared["prompt_modulation"] = NDArray(scalars: promptModulation.asArray(Float.self),
                                               shape: promptModulation.shape)
-        var hidden = NDArray(scalars: x.asArray(Float.self), shape: x.shape)
-        let prepared = Date()
-        for group in groups {
+        if negative { shared["context"] = negativeContext }
+        let hidden = try await runGroups(groups.indices, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
+                                         shared: shared, step: step, skipSelfAttention: skipSelfAttention)
+        shared.removeAll()
+        LTXDebug.log(String(format: "[roi-refine-coreai] %d groups %.2fs", groups.count, Date().timeIntervalSince(start)))
+        return try Self.mlx(hidden, shape: x.shape)
+    }
+
+    /// The conditional pass and the STG pass of one step together. STG perturbs only the STG blocks, so every group
+    /// before the first one holding an STG block computes the same hidden states in both passes: those groups run
+    /// once and the perturbed pass branches off there (about 5 of 12 groups extra for block 28, not 12).
+    func conditionalAndPerturbed(
+        x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
+        rope: (cosine: NDArray, sine: NDArray)? = nil
+    ) async throws -> (conditional: MLXArray, perturbed: MLXArray) {
+        guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
+        guard supportsSelfAttentionSkip,
+            let branch = layerGroups.firstIndex(where: { !Set($0).isDisjoint(with: Self.stgBlocks) })
+        else {
+            throw LTXError.invalidConfiguration(
+                "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
+                + "--stg-blocks covering exactly those blocks")
+        }
+        var shared = constant
+        if let rope {
+            shared["rope_cosine"] = rope.cosine
+            shared["rope_sine"] = rope.sine
+        }
+        shared["modulation"] = NDArray(scalars: modulation.asArray(Float.self), shape: modulation.shape)
+        shared["row_select"] = NDArray(scalars: rowSelect.asArray(Float.self), shape: rowSelect.shape)
+        shared["prompt_modulation"] = NDArray(scalars: promptModulation.asArray(Float.self),
+                                              shape: promptModulation.shape)
+        let start = Date()
+        let common = try await runGroups(0 ..< branch, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
+                                         shared: shared, step: step, skipSelfAttention: false)
+        let conditional = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
+                                              skipSelfAttention: false)
+        let perturbed = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
+                                            skipSelfAttention: true)
+        shared.removeAll()
+        LTXDebug.log(String(format: "[roi-refine-coreai] conditional + STG (%d + %d groups) %.2fs",
+                            groups.count, groups.count - branch, Date().timeIntervalSince(start)))
+        return (try Self.mlx(conditional, shape: x.shape), try Self.mlx(perturbed, shape: x.shape))
+    }
+
+    /// Runs `range` of the groups in order from `hidden`, each group's output NDArray fed straight to the next.
+    private func runGroups(
+        _ range: Range<Int>, hidden start: NDArray, shared: [String: NDArray], step: Int, skipSelfAttention: Bool
+    ) async throws -> NDArray {
+        let skipOn = NDArray(scalars: [Float(1)], shape: [1]), skipOff = NDArray(scalars: [Float(0)], shape: [1])
+        var hidden = start
+        for index in range {
+            let group = groups[index], layers = layerGroups[index]
             var inputs = shared
             if group.contextKV {
                 guard group.keyValues.indices.contains(step) else {
@@ -134,6 +298,10 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                 inputs["context_value"] = group.keyValues[step].value
             }
             inputs["x"] = hidden
+            if group.selfAttentionSkip {   // the STG pass perturbs only the groups holding an STG block
+                let perturbs = skipSelfAttention && !Set(layers).isDisjoint(with: Self.stgBlocks)
+                inputs["self_attn_skip"] = perturbs ? skipOn : skipOff
+            }
             inputs[group.saltName] = NDArray(scalars: [Float](repeating: 0, count: group.saltWidth),
                                              shape: [group.saltWidth])
             var result = try await group.function.run(inputs: inputs)
@@ -142,17 +310,16 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             }
             hidden = output
         }
-        shared.removeAll()
-        let ran = Date()
-        let values = try hidden.view(as: Float.self).withUnsafePointer { pointer, outShape, _ in
+        return hidden
+    }
+
+    private static func mlx(_ array: NDArray, shape: [Int]) throws -> MLXArray {
+        let values = try array.view(as: Float.self).withUnsafePointer { pointer, outShape, _ in
             var count = 1
             for index in 0 ..< outShape.count { count *= outShape[index] }
             return Array(UnsafeBufferPointer(start: pointer, count: count))
         }
-        LTXDebug.log(String(format: "[roi-refine-coreai] inputs %.2fs, 12 groups %.2fs, output %.2fs",
-                            prepared.timeIntervalSince(start), ran.timeIntervalSince(prepared),
-                            Date().timeIntervalSince(ran)))
-        return MLXArray(values, x.shape)
+        return MLXArray(values, shape)
     }
 }
 
@@ -205,20 +372,35 @@ struct SafetensorsFloat16Reader {
 struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
     let sigmas: [Float]
     let arrays: [String: MLXArray]
+    let metadata: [String: String]
     /// Each step's row in the exported file, which indexes its precomputed context keys/values.
     let exportedRows: [Int]
+    /// The file the constants came from (identifies which set the DiT groups hold).
+    let path: String
 
-    init(path: String) throws {
-        arrays = try loadArrays(url: URL(fileURLWithPath: path))
+    init(path: String, expectedPromptSHA256: String? = nil) throws {
+        let (loadedArrays, loadedMetadata) = try loadArraysAndMetadata(url: URL(fileURLWithPath: path))
+        arrays = loadedArrays
+        metadata = loadedMetadata
+        if let expectedPromptSHA256,
+           metadata["prompt_embedding_sha256"] != expectedPromptSHA256 {
+            throw LTXError.invalidConfiguration(
+                "\(path) was not exported from this pack's prompt embedding")
+        }
         guard let sigmas = arrays["sigmas"] else { throw LTXError.invalidConfiguration("\(path) has no sigmas") }
         self.sigmas = sigmas.asArray(Float.self)
         exportedRows = Array(0 ..< (self.sigmas.count - 1))
+        self.path = path
     }
 
-    private init(sigmas: [Float], arrays: [String: MLXArray], exportedRows: [Int]) {
+    private init(
+        sigmas: [Float], arrays: [String: MLXArray], metadata: [String: String], exportedRows: [Int], path: String
+    ) {
         self.sigmas = sigmas
         self.arrays = arrays
+        self.metadata = metadata
         self.exportedRows = exportedRows
+        self.path = path
     }
 
     /// Distilled schedules by step count (the terminal 0 left out). 1-3 are the stage-2 refine schedule and
@@ -239,6 +421,27 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
     /// (--sigmas 1,0.99375,...,0.421875,0) serve any step count; older ones only their own schedule, which a
     /// nil `steps` keeps (a nil on all-sigma constants means `defaultSteps`).
     func scheduled(steps: Int?) throws -> ROIRefineConstants {
+        // Constants exported for a range of step counts (--sigmas ltx2:<a>-<b>) carry each count's rows.
+        if let raw = metadata["schedules"], !raw.isEmpty,
+            let table = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: [Int]]
+        {
+            let available = table.keys.compactMap(Int.init).sorted()
+            let count = steps ?? available.last ?? 0
+            guard let rows = table[String(count)], rows.allSatisfy({ sigmas.indices.contains($0) }) else {
+                throw LTXError.invalidConfiguration(
+                    "these ROI refine constants hold schedules for \(available) steps, not \(count)")
+            }
+            return remapped(rows: rows, sigmas: rows.map { sigmas[$0] })
+        }
+        // Constants exported with another schedule (--sigmas ltx2:<n>, the ltx-trainer validation sampler) keep it:
+        // they serve exactly their own step count.
+        if !Set(Self.distilledSchedules[8]!).isSubset(of: Set(sigmas)) {
+            guard steps == nil || steps == sigmas.count - 1 else {
+                throw LTXError.invalidConfiguration(
+                    "these ROI refine constants hold their own \(sigmas.count - 1)-step schedule, not \(steps!) steps")
+            }
+            return self
+        }
         let wanted: [Float]
         if let steps {
             guard let schedule = Self.distilledSchedules[steps] else {
@@ -258,6 +461,11 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
             }
             return row
         }
+        return remapped(rows: rows, sigmas: wanted)
+    }
+
+    /// The constants re-indexed so step i reads exported row rows[i] (sigmas: that schedule without the final 0).
+    private func remapped(rows: [Int], sigmas wanted: [Float]) -> ROIRefineConstants {
         var remapped = arrays.filter { key, _ in
             !["modulation_", "prompt_modulation_", "embedding_"].contains { key.hasPrefix($0) }
         }
@@ -266,7 +474,8 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
                 remapped["\(name)_\(step)"] = arrays["\(name)_\(row)"]
             }
         }
-        return ROIRefineConstants(sigmas: wanted + [0], arrays: remapped, exportedRows: rows)
+        return ROIRefineConstants(
+            sigmas: wanted + [0], arrays: remapped, metadata: metadata, exportedRows: rows, path: path)
     }
 
     subscript(_ name: String) -> MLXArray {
@@ -303,33 +512,72 @@ extension LTXPipeline {
     }
 
     /// Denoise the ROI tokens of one window with the Core AI DiT. `source` is the window's normalized latent
-    /// (1, 128, F, H, W); returns the refined latent of the same shape. The source is both the appended
-    /// reference and the clean context; draw tokens start from it re-noised to sigmas[0].
+    /// (1, 128, F, H, W); returns the refined latent of the same shape. The source is the clean context and,
+    /// unless `reference` (same shape) is given, also the appended reference; draw tokens start from it re-noised
+    /// to sigmas[0].
     @available(macOS 27.0, *)
     func denoiseROI(
-        source: MLXArray, tokenMask: [Float], shape: VideoLatentShape, constants: ROIRefineConstants,
-        dit: CoreAIDiTGroups, seed: UInt64
+        source: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], shape: VideoLatentShape,
+        constants: ROIRefineConstants, dit: CoreAIDiTGroups, seed: UInt64,
+        initialTargetNoise: ROIRefineInitialNoise? = nil
     ) async throws -> MLXArray {
+        var window = try prepareROIDenoise(
+            source: source, reference: reference, tokenMask: tokenMask, shape: shape, constants: constants,
+            seed: seed, initialTargetNoise: initialTargetNoise)
+        for step in 0 ..< (constants.sigmas.count - 1) {
+            window = try await roiDenoiseStep(window, step: step, constants: constants, dit: dit)
+        }
+        return finishROIDenoise(window)
+    }
+
+    /// The window's tokens re-noised to sigmas[0] (see `denoiseROI`). `allowPruning: false` keeps every token, as
+    /// windows averaged with their neighbours need.
+    @available(macOS 27.0, *)
+    func prepareROIDenoise(
+        source: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], shape: VideoLatentShape,
+        constants: ROIRefineConstants, seed: UInt64, initialTargetNoise: ROIRefineInitialNoise? = nil,
+        allowPruning: Bool = true
+    ) throws -> ROIDenoiseWindow {
         let target = shape.frames * shape.height * shape.width
-        guard tokenMask.count == target, constants["rope_cosine"].dim(1) == 2 * target else {
-            throw LTXError.invalidConfiguration("token mask / constants do not match a \(target)-token window")
+        guard tokenMask.count == target, constants["rope_cosine"].dim(1) == 2 * target,
+            reference.map({ $0.shape == source.shape }) ?? true
+        else {
+            throw LTXError.invalidConfiguration("token mask / constants / reference do not match a \(target)-token window")
         }
         let sigmas = constants.sigmas
-        let patchWeight = constants["patchify_weight"], patchBias = constants["patchify_bias"]
-        let outWeight = constants["proj_out_weight"], outBias = constants["proj_out_bias"]
-        let table = constants["scale_shift_table"]
         let sourceTokens = patchify(source).asType(.float32)[0]                   // (target, 128)
-        var clean = MLX.concatenated([sourceTokens, sourceTokens], axis: 0)      // + appended reference
+        let referenceTokens = reference.map { patchify($0).asType(.float32)[0] } ?? sourceTokens
+        var clean = MLX.concatenated([sourceTokens, referenceTokens], axis: 0)   // + appended reference
         var draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([target], type: Bool.self)])
         MLXRandom.seed(seed)
-        var noise = MLXRandom.normal(clean.shape)
+        let independentNoise = MLXRandom.normal(clean.shape)
+        let requestedCorrelation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
+            .flatMap(Float.init) ?? 0
+        var noise: MLXArray
+        if let initialTargetNoise {
+            let sceneNoise = initialTargetNoise.array
+            guard sceneNoise.shape == [target, sourceTokens.dim(1)] else {
+                throw LTXError.invalidConfiguration(
+                    "scene noise timeline does not match target tokens: \(sceneNoise.shape)")
+            }
+            // Reference tokens are always kept clean, but retain independent values
+            // for the shared tensor shape used by pruning and row selection.
+            noise = MLX.concatenated([
+                sceneNoise, independentNoise[target ..< 2 * target],
+            ], axis: 0)
+        } else {
+            noise = roiTemporalNoise(
+                independentNoise, frames: shape.frames, height: shape.height, width: shape.width,
+                correlation: requestedCorrelation)
+        }
         // Opt-in (LTX_ROI_PRUNE_MARGIN=k): only tokens within k latent cells of a drawn token, and the same reference
         // tokens, go through the DiT; the others are kept tokens far from the mosaic and stay clean. DiT ~8% faster,
         // but off by default: Core AI holds ~2.5 GB more for every token count it meets, and a long export with
         // pruning grew the server past 60 GB until the GPU command buffers failed.
         var subset: [Int32]? = nil
         var rope: (cosine: NDArray, sine: NDArray)? = nil
-        let margin = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1
+        let margin = allowPruning
+            ? ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1 : -1
         if margin >= 0 {
             // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
             // margin. The kept continuation frames have no drawn tokens of their own, and dropping them would cut
@@ -385,29 +633,102 @@ extension LTXPipeline {
         let tokens = clean.dim(0)
         let draw2d = draw.reshaped([tokens, 1])
         let rowSelect = MLX.stacked([draw, .!draw], axis: 1).asType(.float32)    // row 0 = sigma, row 1 = 0
-        var latent = MLX.where(draw2d, MLXArray(sigmas[0]) * noise + MLXArray(1 - sigmas[0]) * clean, clean)
+        let latent = MLX.where(draw2d, MLXArray(sigmas[0]) * noise + MLXArray(1 - sigmas[0]) * clean, clean)
         MLX.eval(latent, rowSelect)
-        for step in 0 ..< (sigmas.count - 1) {
+        return ROIDenoiseWindow(
+            shape: shape, sourceTokens: sourceTokens, clean: clean, draw2d: draw2d, rowSelect: rowSelect,
+            subset: subset, rope: rope, latent: latent)
+    }
+
+    /// One Euler step (`step` of the constants' schedule) of `window`, with CFG / STG when `ROIRefineGuidance` asks.
+    @available(macOS 27.0, *)
+    func roiDenoiseStep(
+        _ window: ROIDenoiseWindow, step: Int, constants: ROIRefineConstants, dit: CoreAIDiTGroups
+    ) async throws -> ROIDenoiseWindow {
+        let sigmas = constants.sigmas
+        let patchWeight = constants["patchify_weight"], patchBias = constants["patchify_bias"]
+        let outWeight = constants["proj_out_weight"], outBias = constants["proj_out_bias"]
+        let table = constants["scale_shift_table"]
+        let clean = window.clean, draw2d = window.draw2d, rowSelect = window.rowSelect, rope = window.rope
+        var latent = window.latent
+        let guidance = ROIRefineGuidance.current
+        do {
             let x = MLX.matmul(latent, patchWeight.transposed()) + patchBias
-            let hidden = try await dit(
-                x: x, modulation: constants["modulation_\(step)"], rowSelect: rowSelect,
-                promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step], rope: rope)
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
-            let mean = hidden.mean(axis: -1, keepDims: true)
-            let variance = ((hidden - mean) * (hidden - mean)).mean(axis: -1, keepDims: true)
-            let normalized = (hidden - mean) * MLX.rsqrt(variance + 1e-6)
-            let velocity = MLX.matmul(normalized * (1 + scale) + shift, outWeight.transposed()) + outBias
-            latent = MLX.where(draw2d, latent + MLXArray(sigmas[step + 1] - sigmas[step]) * velocity, clean)
+            // the guided passes send the same inputs several times: each pass gets its own copy
+            let xValues = x.asArray(Float.self), xShape = x.shape
+            let rowValues = rowSelect.asArray(Float.self), rowShape = rowSelect.shape
+            func head(_ hidden: MLXArray) -> MLXArray {
+                let mean = hidden.mean(axis: -1, keepDims: true)
+                let variance = ((hidden - mean) * (hidden - mean)).mean(axis: -1, keepDims: true)
+                let normalized = (hidden - mean) * MLX.rsqrt(variance + 1e-6)
+                return MLX.matmul(normalized * (1 + scale) + shift, outWeight.transposed()) + outBias
+            }
+            func velocity(negative: Bool = false) async throws -> MLXArray {
+                head(try await dit(
+                    x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
+                    rowSelect: MLXArray(rowValues, rowShape),
+                    promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step],
+                    rope: rope, negative: negative))
+            }
+            let sigma = sigmas[step], next = sigmas[step + 1]
+            // with STG the conditional and perturbed passes share every group before the first STG block
+            let conditional: MLXArray, perturbed: MLXArray?
+            if guidance.stg != 0 {
+                let pair = try await dit.conditionalAndPerturbed(
+                    x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
+                    rowSelect: MLXArray(rowValues, rowShape),
+                    promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step],
+                    rope: rope)
+                conditional = head(pair.conditional)
+                perturbed = head(pair.perturbed)
+            } else {
+                conditional = try await velocity()
+                perturbed = nil
+            }
+            if guidance.isActive {
+                // As ltx-core's MultiModalGuider on the x0 predictions (x0 = x - sigma * v on drawn tokens; kept and
+                // reference tokens are their own x0): cond + (cfg - 1)(cond - neg) + stg (cond - perturbed), then
+                // rescaled towards cond's standard deviation, and the kept tokens put back.
+                let tokenSigma = MLX.where(draw2d, MLXArray(sigma), MLXArray(Float(0)))
+                func x0(_ v: MLXArray) -> MLXArray { latent - tokenSigma * v }
+                let condX0 = x0(conditional)
+                var guided = condX0
+                if guidance.cfg != 1 {
+                    guided = guided + MLXArray(guidance.cfg - 1) * (condX0 - x0(try await velocity(negative: true)))
+                }
+                if let perturbed {
+                    guided = guided + MLXArray(guidance.stg) * (condX0 - x0(perturbed))
+                }
+                if guidance.rescale != 0 {
+                    let factor = MLX.std(condX0) / MLX.std(guided)
+                    guided = guided * (MLXArray(guidance.rescale) * factor + MLXArray(1 - guidance.rescale))
+                }
+                guided = MLX.where(draw2d, guided, clean)
+                // Euler from the guided x0: x_next = x0 + (next / sigma)(x - x0); at next = 0 it is x0 itself.
+                latent = MLX.where(draw2d, guided + MLXArray(next / sigma) * (latent - guided), clean)
+            } else {
+                latent = MLX.where(draw2d, latent + MLXArray(next - sigma) * conditional, clean)
+            }
             MLX.eval(latent)
         }
-        if let subset {   // put the refined subset back among the untouched target tokens
+        var next = window
+        next.latent = latent
+        return next
+    }
+
+    /// The refined latent (1, 128, F, H, W) of a denoised `window`.
+    @available(macOS 27.0, *)
+    func finishROIDenoise(_ window: ROIDenoiseWindow) -> MLXArray {
+        let target = window.sourceTokens.dim(0)
+        if let subset = window.subset {   // put the refined subset back among the untouched target tokens
             let kept = subset.count / 2
-            var full = sourceTokens
-            full[MLXArray(Array(subset[0 ..< kept]))] = latent[0 ..< kept]
-            return unpatchify(full[.newAxis], shape: shape)
+            var full = window.sourceTokens
+            full[MLXArray(Array(subset[0 ..< kept]))] = window.latent[0 ..< kept]
+            return unpatchify(full[.newAxis], shape: window.shape)
         }
-        return unpatchify(latent[0 ..< target][.newAxis], shape: shape)
+        return unpatchify(window.latent[0 ..< target][.newAxis], shape: window.shape)
     }
 
     /// ROI refine of each job (an mp4 window) with the Core AI DiT.

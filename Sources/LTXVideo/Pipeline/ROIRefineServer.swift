@@ -13,6 +13,7 @@ import MLXNN
 ///   constants/fps-<fps>.safetensors one per frame rate (export_ltx23_roi_refine_constants.py --fps), 512 window
 ///   constants/size-<n>/fps-<fps>.safetensors  the same for a smaller window (--size n; needs variable DiT groups)
 ///   constants/size-<w>x<h>/fps-<fps>.safetensors for rectangular windows (--width w --height h)
+///   constants-f<frames>/...         the same layout for LTX_ROI_WINDOW_FRAMES windows other than 33 (--frames)
 struct ROIRefineCanvas: Equatable {
     let width: Int
     let height: Int
@@ -74,16 +75,40 @@ private struct ROIRefineWindowsResult {
 
 @available(macOS 27.0, *)
 public final class ROIRefineSession: @unchecked Sendable {
-    public static let windowFrames = 33
+    /// Frames per LTX window (8n + 1). 33 is what the ROI LoRAs were trained on; LTX_ROI_WINDOW_FRAMES asks for
+    /// longer windows (fewer seams, one denoise over more of the scene), drawn with the constants of
+    /// `constantsDirectory` and needing DiT groups exported for 2 x that many tokens.
+    public static let windowFrames: Int = {
+        let value = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_FRAMES"].flatMap(Int.init) ?? 33
+        return min(max(9, (value - 1) / 8 * 8 + 1), 241)
+    }()
+    /// The pack's constants for `windowFrames`: "constants" for 33 frames, else "constants-f<frames>" (exported with
+    /// export_ltx23_roi_refine_constants.py --frames <frames>), with the same fps / size-<n> layout.
+    static var constantsDirectory: String { constantsDirectory(frames: windowFrames) }
+    static func constantsDirectory(frames: Int) -> String { frames == 33 ? "constants" : "constants-f\(frames)" }
+    /// Frames of the short window that finishes a scene of long windows (the pack's 33-frame constants): when the
+    /// last few frames fit in it, they are not drawn by another full long window. LTX_ROI_TAIL_WINDOW=0 turns it off.
+    static let tailWindowFrames = 33
+    static let tailWindowEnabled = ProcessInfo.processInfo.environment["LTX_ROI_TAIL_WINDOW"] != "0"
     /// Minimum overlap between neighbouring windows; the windows are then spread evenly over the scene.
     public static let windowOverlap = 4
     /// Frames a window takes over from the previous one as kept tokens (1 = one latent frame, 9 = two). 0 = the
     /// older independent windows with a cross-fade. LTX_ROI_CONDITION_FRAMES overrides it.
     public static let conditionFrames: Int = {
-        let value = ProcessInfo.processInfo.environment["LTX_ROI_CONDITION_FRAMES"].flatMap(Int.init) ?? 9
+        let environment = ProcessInfo.processInfo.environment
+        // The experiment override is deliberately not exposed by mioh yet.
+        let value = (environment["LTX_ROI_EXPERIMENT_CONDITION_FRAMES"]
+            ?? environment["LTX_ROI_CONDITION_FRAMES"]).flatMap(Int.init) ?? 9
         return value <= 0 ? 0 : min(max(1, (value - 1) / 8 * 8 + 1), 17)
     }()
-    static let inputSide = 256
+    /// Overlapping windows averaged in latent space after every denoising step, from one scene-wide initial noise
+    /// (MultiDiffusion-style), instead of chaining each window on the previous one's last frames. LTX_ROI_WINDOW_HOP
+    /// gives the step between window starts in frames (a multiple of 8 below the window); 0 or unset = chaining.
+    public static let windowHop: Int = {
+        let value = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_HOP"].flatMap(Int.init) ?? 0
+        let hop = value / 8 * 8
+        return hop > 0 && hop < windowFrames - 1 ? hop : 0
+    }()
     public static let outputSide = 512
 
     private let pack: URL
@@ -95,15 +120,31 @@ public final class ROIRefineSession: @unchecked Sendable {
     private let windowSides: [Int]
     private let rectangularCanvases: [ROIRefineCanvas]
     private let forcedSquareWindow: Bool
+    /// New packs bind every geometry's constants to the exact training prompt cache.
+    /// Nil keeps legacy packs readable; structure-guide production packs must set it.
+    private let promptEmbeddingSHA256: String?
     /// Experimental Draw Things-style consolidation: keep the chained scene in latent space and decode once.
     /// It is opt-in until the visual A/B has cleared the different VAE boundary behaviour.
     private let latentWindowStitching: Bool
+    /// Experimental only: build one noise timeline for the whole ROI scene and
+    /// slice it for every window, so overlap and fresh tokens never restart the
+    /// texture seed at a 33-frame boundary.
+    private let sceneNoiseTimeline: Bool
     /// VAE compute type (nil: float32).
     private let vaeType: DType?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
 
     public init(pack: URL) async throws {
         self.pack = pack
+        let manifestURL = pack.appendingPathComponent("roi-refine-pack.json")
+        let manifest = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
+        promptEmbeddingSHA256 = manifest["promptEmbeddingSHA256"] as? String
+        if manifest["inputMode"] as? String == "structure-guide",
+           promptEmbeddingSHA256?.count != 64 {
+            throw LTXError.invalidConfiguration(
+                "structure-guide pack must bind constants to promptEmbeddingSHA256")
+        }
         Memory.cacheLimit = 2 << 30
         var memory = MemoryOptimizationConfig.light
         memory.vaeTemporalTileSize = 8
@@ -115,6 +156,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         // LTX_ROI_LATENT_WINDOW_STITCH=0 and LTX_ROI_VAE_DTYPE=fp32 restore the former behaviour.
         let environment = ProcessInfo.processInfo.environment
         latentWindowStitching = environment["LTX_ROI_LATENT_WINDOW_STITCH"] != "0"
+        sceneNoiseTimeline = environment["LTX_ROI_SCENE_NOISE_TIMELINE"] == "1"
         vaeType = switch environment["LTX_ROI_VAE_DTYPE"] {
         case "fp32": nil
         case "fp16": .float16
@@ -131,14 +173,14 @@ public final class ROIRefineSession: @unchecked Sendable {
         // No 256 window: Core AI keeps a specialisation per token count and re-specialises (10-15 s per call)
         // once a session cycles through more than about four window shapes, so small crops share the 384 window.
         windowSides = forced.map { [$0] } ?? ([384, 512, 768, 1024].filter {
-            $0 == 512 || FileManager.default.fileExists(atPath: pack.appendingPathComponent("constants/size-\($0)").path)
+            $0 == 512 || FileManager.default.fileExists(atPath: pack.appendingPathComponent("\(Self.constantsDirectory)/size-\($0)").path)
         })
         rectangularCanvases = [
             ROIRefineCanvas(width: 512, height: 256),
             ROIRefineCanvas(width: 256, height: 512),
         ].filter { canvas in
             FileManager.default.fileExists(
-                atPath: pack.appendingPathComponent("constants/\(canvas.directoryName!)").path)
+                atPath: pack.appendingPathComponent("\(Self.constantsDirectory)/\(canvas.directoryName!)").path)
         }
     }
 
@@ -165,9 +207,12 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// RoPE positions depend on the frame rate and the window side, so the constants come per rate and side; the
     /// nearest rate is used. The DiT groups hold one set at a time.
     /// Cached by the file used, so rates written slightly differently (29.97 / 29.97002997) share one copy.
-    private func constants(fps: Double, canvas: ROIRefineCanvas) throws -> ROIRefineConstants {
-        let directory = canvas.directoryName.map { pack.appendingPathComponent("constants/\($0)") }
-            ?? pack.appendingPathComponent("constants")
+    private func constants(
+        fps: Double, canvas: ROIRefineCanvas, frames: Int = ROIRefineSession.windowFrames
+    ) throws -> ROIRefineConstants {
+        let root = Self.constantsDirectory(frames: frames)
+        let directory = canvas.directoryName.map { pack.appendingPathComponent("\(root)/\($0)") }
+            ?? pack.appendingPathComponent(root)
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("fps-") && $0.pathExtension == "safetensors" }
         let rated = files.compactMap { url -> (Double, URL)? in
@@ -182,13 +227,19 @@ public final class ROIRefineSession: @unchecked Sendable {
                 "roi-refine: no constants for \(fps) fps, using \(nearest.0)\n".utf8))
         }
         let key = nearest.1.path
-        let value = try constants[key] ?? ROIRefineConstants(path: key)
+        let value = try constants[key] ?? ROIRefineConstants(
+            path: key, expectedPromptSHA256: promptEmbeddingSHA256)
         constants[key] = value
-        if activeConstants != key {
-            dit.setConstants(context: value["context"], cosine: value["rope_cosine"], sine: value["rope_sine"])
-            activeConstants = key
-        }
+        activate(value)
         return value
+    }
+
+    /// Hands `value`'s prompt context and RoPE to the DiT groups unless they already hold them.
+    private func activate(_ value: ROIRefineConstants) {
+        guard activeConstants != value.path else { return }
+        dit.setConstants(context: value["context"], cosine: value["rope_cosine"], sine: value["rope_sine"],
+                         negativeContext: value.arrays["context_negative"])
+        activeConstants = value.path
     }
 
     /// `restored`: frames x 3 x 256 x 256 planar RGB in 0...1. `masks`: frames x 256 x 256 (mosaic area > 0.5).
@@ -197,20 +248,37 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// height to 256 separately). The model is given the crop at its true shape, centered in the 512 square with
     /// the edges repeated, and its output is stretched back to the square. `cropSide` is the crop's longer side in
     /// source pixels; it picks the window side (`windowSide`). The result is `outputSide` square (512 or 1024).
+    /// `structureGuide`: the structure-only guide input of the v4 LoRA. With it, `restored` is the original mosaic
+    /// crop, kept as the clean context (the trainer's mask condition), and the appended reference is this
+    /// BasicVSR++ crop low-passed by `ROIStructureGuide`. Without it, `restored` is both.
+    /// `restored`, `structureGuide` and `masks` are square crops of the same view; each may have its own side (mioh
+    /// sends the structure-guide pack's original crop at the canvas resolution, the guide and masks at 256).
     public func refineScene(
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
         outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42,
-        steps: Int? = nil
+        steps: Int? = nil, structureGuide: [Float16]? = nil
     ) async throws -> [Float16] {
         let totalStart = Date()
         let prepareStart = totalStart
-        let side = Self.inputSide, plane = side * side
-        guard frames > 0, restored.count == frames * 3 * plane, masks.count == frames * plane else {
-            throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) frames")
+        guard frames > 0, let side = Self.squareSide(restored.count, frames: frames, channels: 3),
+            let maskSide = Self.squareSide(masks.count, frames: frames, channels: 1)
+        else {
+            throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) square frames")
+        }
+        let guideSide = try structureGuide.map { guide -> Int in
+            guard let guideSide = Self.squareSide(guide.count, frames: frames, channels: 3) else {
+                throw LTXError.invalidConfiguration("structure guide size does not match \(frames) square frames")
+            }
+            return guideSide
         }
         let canvas = windowCanvas(cropSide: cropSide, aspect: aspect, maximumSide: maximumWindowSide)
         let constants = try constants(fps: fps, canvas: canvas).scheduled(steps: steps)
-        // (frames, 3, 256, 256) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
+        // the short window that may finish a scene of long windows (nil when the pack has no 33-frame constants)
+        let tailConstants: ROIRefineConstants? = Self.tailWindowEnabled && Self.windowFrames > Self.tailWindowFrames
+            ? try? self.constants(fps: fps, canvas: canvas, frames: Self.tailWindowFrames).scheduled(steps: steps)
+            : nil
+        activate(constants)
+        // (frames, 3, side, side) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
         // the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)
         let shape = AspectCanvas(aspect: aspect)
@@ -219,22 +287,35 @@ public final class ROIRefineSession: @unchecked Sendable {
         ).transposed(0, 2, 3, 1) * 2 - 1
         let maskHeight = canvas.height / 2, maskWidth = canvas.width / 2
         let canvasMasks = shape.toCanvas(
-            MLXArray(masks, [frames, side, side]), canvasHeight: maskHeight, canvasWidth: maskWidth, edges: false)
-            .asArray(Float.self)
+            MLXArray(masks, [frames, maskSide, maskSide]), canvasHeight: maskHeight, canvasWidth: maskWidth,
+            edges: false
+        ).asArray(Float.self)
+        // the guide is low-passed at the canvas, where the trainer made it (512 -> 64 -> 512)
+        let reference = structureGuide.map { guide in
+            ROIStructureGuide.apply(shape.toCanvas(
+                MLXArray(guide, [frames, 3, guideSide!, guideSide!]).asType(.float32),
+                canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
+            )).transposed(0, 2, 3, 1) * 2 - 1
+        }
         MLX.eval(video)
+        if let reference { MLX.eval(reference) }
 
         let prepareTime = Date().timeIntervalSince(prepareStart)
 
-        var windows = Self.conditionFrames > 0
+        var windows = Self.windowHop > 0 && frames > Self.windowFrames
+            ? try await averagedWindows(video: video, reference: reference, masks: canvasMasks,
+                                        maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
+                                        constants: constants, seed: seed)
+            : Self.conditionFrames > 0
             ? (latentWindowStitching && frames > Self.windowFrames
-                ? try await latentChainedWindows(video: video, masks: canvasMasks, maskHeight: maskHeight,
-                                                 maskWidth: maskWidth, frames: frames,
-                                                 constants: constants, seed: seed)
-                : try await chainedWindows(video: video, masks: canvasMasks, maskHeight: maskHeight,
-                                           maskWidth: maskWidth, frames: frames,
+                ? try await latentChainedWindows(video: video, reference: reference, masks: canvasMasks,
+                                                 maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
+                                                 constants: constants, tailConstants: tailConstants, seed: seed)
+                : try await chainedWindows(video: video, reference: reference, masks: canvasMasks,
+                                           maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
                                            constants: constants, seed: seed))
-            : try await blendedWindows(video: video, masks: canvasMasks, maskHeight: maskHeight,
-                                       maskWidth: maskWidth, frames: frames,
+            : try await blendedWindows(video: video, reference: reference, masks: canvasMasks,
+                                       maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
                                        constants: constants, seed: seed)
         let composeStart = Date()
         var result = shape.fromCanvas(
@@ -250,6 +331,14 @@ public final class ROIRefineSession: @unchecked Sendable {
         return output
     }
 
+    /// The side of `frames` square planes of `channels` channels held in `count` values, or nil.
+    static func squareSide(_ count: Int, frames: Int, channels: Int) -> Int? {
+        guard frames > 0, count > 0, count % (frames * channels) == 0 else { return nil }
+        let plane = count / (frames * channels)
+        let side = Int(Double(plane).squareRoot().rounded())
+        return side * side == plane ? side : nil
+    }
+
     /// Returns the MLX buffer cache to the system; call between scenes, when no scene array is referenced.
     public func releaseCache() {
         Memory.clearCache()
@@ -258,7 +347,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// Windows spread evenly with at least `windowOverlap` frames in common, each drawn on its own (seed varies per
     /// window) and linearly cross-faded. Detail is redrawn every window, which shows as a change about once a second.
     private func blendedWindows(
-        video: MLXArray, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        video: MLXArray, reference: MLXArray?, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
         constants: ROIRefineConstants, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
@@ -285,8 +374,9 @@ public final class ROIRefineSession: @unchecked Sendable {
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
                 let refined = try await refineWindow(
-                    clip: clip.transposed(3, 0, 1, 2)[.newAxis], tokenMask: tokens, constants: constants,
-                    seed: seed &+ UInt64(start))
+                    clip: clip.transposed(3, 0, 1, 2)[.newAxis],
+                    reference: reference.map { Self.windowClip($0, start: start, real: real) },
+                    tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start))
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -316,7 +406,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// already drew, given as kept (clean) tokens, so it continues that detail instead of drawing new detail. All
     /// windows share one noise seed. The last window is aligned to the scene's end; its extra overlap cross-fades.
     private func chainedWindows(
-        video: MLXArray, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        video: MLXArray, reference: MLXArray?, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
         constants: ROIRefineConstants, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
@@ -350,9 +440,11 @@ public final class ROIRefineSession: @unchecked Sendable {
             }
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
+                // the reference keeps the guide's own frames; only the clean context continues the previous window
                 let refined = try await refineWindow(
-                    clip: clip.transposed(3, 0, 1, 2)[.newAxis], tokenMask: tokens, constants: constants,
-                    seed: seed)
+                    clip: clip.transposed(3, 0, 1, 2)[.newAxis],
+                    reference: reference.map { Self.windowClip($0, start: start, real: real) },
+                    tokenMask: tokens, constants: constants, seed: seed)
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -379,8 +471,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// temporal stride; the first kept latent slots come directly from the preceding refined window. The complete
     /// scene is decoded once (temporally tiled by `LTXPipeline`) after all windows have been denoised.
     private func latentChainedWindows(
-        video: MLXArray, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
-        constants: ROIRefineConstants, seed: UInt64
+        video: MLXArray, reference: MLXArray?, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        constants: ROIRefineConstants, tailConstants: ROIRefineConstants? = nil, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
         let window = Self.windowFrames
@@ -392,17 +484,30 @@ public final class ROIRefineSession: @unchecked Sendable {
         // Both paddedFrames and every start are 8n+1 / 8n respectively, so latent slots have one unambiguous
         // global position. The repeated tail is removed after the single final decode.
         let paddedFrames = ((frames - 1 + 7) / 8) * 8 + 1
-        let finalStart = max(0, paddedFrames - window)
-        var starts = [0]
-        while starts.last! < finalStart { starts.append(min(starts.last! + step, finalStart)) }
+        let tail = tailConstants == nil ? nil : Self.tailWindowFrames
+        let plan = Self.windowPlan(paddedFrames: paddedFrames, window: window, condition: condition, tail: tail)
 
-        let windowLatents = (window - 1) / 8 + 1
         let totalLatents = (paddedFrames - 1) / 8 + 1
         let latentHeight = video.dim(1) / 32, latentWidth = video.dim(2) / 32
         let stitched = MLXArray.zeros([1, 128, totalLatents, latentHeight, latentWidth])
+        let temporalNoise: MLXArray?
+        if sceneNoiseTimeline {
+            let plane = latentHeight * latentWidth
+            let target = totalLatents * plane
+            let correlation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
+                .flatMap(Float.init) ?? 0.85
+            MLXRandom.seed(seed)
+            temporalNoise = roiTemporalNoise(
+                MLXRandom.normal([2 * target, 128]), frames: totalLatents,
+                height: latentHeight, width: latentWidth, correlation: correlation
+            )[0 ..< target].reshaped([totalLatents, plane, 128])
+            MLX.eval(temporalNoise!)
+        } else {
+            temporalNoise = nil
+        }
         var coveredLatents = 0
         var timing = ROIRefineSceneTiming()
-        timing.windows = starts.count
+        timing.windows = plan.count
 
         // Encode the source scene once. Window-by-window encoding repeats most of the causal convolution over the
         // 9-frame overlaps; a single 8n+1 encode also gives every window one consistent latent time line.
@@ -414,11 +519,26 @@ public final class ROIRefineSession: @unchecked Sendable {
         let sourceScene = try await pipeline.encodeVideoLatents(frames: vaeType.map { sceneClip.asType($0) } ?? sceneClip)
             .asType(.float32)
         MLX.eval(sourceScene)
+        let referenceScene: MLXArray?
+        if let reference {
+            let padded = paddedFrames == frames ? reference : MLX.concatenated([
+                reference, MLX.repeated(reference[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
+            ])
+            let clip = padded.transposed(3, 0, 1, 2)[.newAxis]
+            let encoded = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
+                .asType(.float32)
+            MLX.eval(encoded)
+            referenceScene = encoded
+        } else {
+            referenceScene = nil
+        }
         timing.encode = Date().timeIntervalSince(encodeStart)
 
-        for (number, start) in starts.enumerated() {
+        for (number, (start, length)) in plan.enumerated() {
             Memory.clearCache()
             let latentStart = start / 8
+            let windowLatents = (length - 1) / 8 + 1
+            let windowConstants = length == window ? constants : tailConstants!
             // `+ 0` materialises a writable value; kept-token replacement must not alter `sourceScene` for later
             // source windows.
             let source = sourceScene[0..., 0..., latentStart ..< latentStart + windowLatents, 0..., 0...] + 0
@@ -428,10 +548,10 @@ public final class ROIRefineSession: @unchecked Sendable {
             }
             MLX.eval(source)
 
-            let real = min(window, max(1, frames - start))
+            let real = min(length, max(1, frames - start))
             let tokenEnd = min(start + real, frames)
             var tokens = Self.tokenMask(
-                masks: masks, height: maskHeight, width: maskWidth, frames: start ..< tokenEnd)
+                masks: masks, height: maskHeight, width: maskWidth, frames: start ..< tokenEnd, windowFrames: length)
             if number > 0 {
                 let perLatent = tokens.count / windowLatents
                 for index in 0 ..< keptLatents * perLatent { tokens[index] = 0 }
@@ -440,11 +560,30 @@ public final class ROIRefineSession: @unchecked Sendable {
             let latent: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
                 let shape = VideoLatentShape.fromPixelDimensions(
-                    batch: 1, channels: 128, frames: window,
+                    batch: 1, channels: 128, frames: length,
                     height: video.dim(1), width: video.dim(2))
+                activate(windowConstants)   // the tail window draws with its own RoPE
                 let denoiseStart = Date()
-                latent = try await pipeline.denoiseROI(
-                    source: source, tokenMask: tokens, shape: shape, constants: constants, dit: dit, seed: seed)
+                let initialNoise = temporalNoise.map {
+                    ROIRefineInitialNoise(array:
+                        $0[latentStart ..< latentStart + windowLatents].reshaped([
+                            windowLatents * latentHeight * latentWidth, 128,
+                        ]))
+                }
+                if let referenceScene {
+                    // a disconnected copy (one latent window, ~0.6 MB): the scene array stays in use by later
+                    // windows, so a slice of it cannot be sent to the pipeline
+                    let slice = referenceScene[0..., 0..., latentStart ..< latentStart + windowLatents, 0..., 0...]
+                    let windowReference = MLXArray(slice.asArray(Float.self), slice.shape)
+                    latent = try await pipeline.denoiseROI(
+                        source: source, reference: windowReference,
+                        tokenMask: tokens, shape: shape, constants: windowConstants, dit: dit, seed: seed,
+                        initialTargetNoise: initialNoise)
+                } else {
+                    latent = try await pipeline.denoiseROI(
+                        source: source, tokenMask: tokens, shape: shape, constants: windowConstants, dit: dit, seed: seed,
+                        initialTargetNoise: initialNoise)
+                }
                 MLX.eval(latent)
                 timing.denoise += Date().timeIntervalSince(denoiseStart)
                 timing.refinedWindows += 1
@@ -487,9 +626,168 @@ public final class ROIRefineSession: @unchecked Sendable {
         return ROIRefineWindowsResult(frames: decoded, timing: timing)
     }
 
+    /// Overlapping windows stepping by `windowHop`, denoised in lockstep: after every step each latent slot that
+    /// several windows draw is replaced, in all of them, by their weighted average (a linear ramp over each overlap,
+    /// so each window dominates its own side and the mix is even only mid-overlap). All windows slice one scene-wide
+    /// initial noise, so they start from the same texture seed where they meet. No window takes kept frames from
+    /// another; a token one window draws and another keeps stays clean in the one that keeps it. The scene is
+    /// encoded and decoded once.
+    private func averagedWindows(
+        video: MLXArray, reference: MLXArray?, masks: [Float], maskHeight: Int, maskWidth: Int, frames: Int,
+        constants: ROIRefineConstants, seed: UInt64
+    ) async throws -> ROIRefineWindowsResult {
+        let operationStart = Date()
+        let window = Self.windowFrames
+        let windowLatents = (window - 1) / 8 + 1, hopLatents = Self.windowHop / 8
+        let paddedFrames = ((frames - 1 + 7) / 8) * 8 + 1
+        let totalLatents = (paddedFrames - 1) / 8 + 1
+        var starts = [0]   // in latent slots; the last window is aligned to the scene's end
+        while starts.last! + windowLatents < totalLatents {
+            starts.append(min(starts.last! + hopLatents, totalLatents - windowLatents))
+        }
+        let latentHeight = video.dim(1) / 32, latentWidth = video.dim(2) / 32
+        let plane = latentHeight * latentWidth, target = windowLatents * plane
+        var timing = ROIRefineSceneTiming()
+        timing.windows = starts.count
+
+        let encodeStart = Date()
+        func encodeScene(_ frames8: MLXArray) async throws -> MLXArray {
+            let padded = paddedFrames == frames ? frames8 : MLX.concatenated([
+                frames8, MLX.repeated(frames8[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
+            ])
+            let clip = padded.transposed(3, 0, 1, 2)[.newAxis]
+            let encoded = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
+                .asType(.float32)
+            MLX.eval(encoded)
+            return encoded
+        }
+        let sourceScene = try await encodeScene(video)
+        var referenceScene: MLXArray? = nil
+        if let reference { referenceScene = try await encodeScene(reference) }
+        timing.encode = Date().timeIntervalSince(encodeStart)
+
+        let correlation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
+            .flatMap(Float.init) ?? 0
+        MLXRandom.seed(seed)
+        let sceneNoise = roiTemporalNoise(
+            MLXRandom.normal([2 * totalLatents * plane, 128]), frames: totalLatents,
+            height: latentHeight, width: latentWidth, correlation: correlation
+        )[0 ..< totalLatents * plane].reshaped([totalLatents, plane, 128])
+        MLX.eval(sceneNoise)
+
+        let denoiseStart = Date()
+        let shape = VideoLatentShape.fromPixelDimensions(
+            batch: 1, channels: 128, frames: window, height: video.dim(1), width: video.dim(2))
+        activate(constants)
+        var states: [ROIDenoiseWindow?] = []
+        var weights: [MLXArray] = []   // (windowLatents, plane, 1): ramp x drawn
+        for (number, slot) in starts.enumerated() {
+            let start = slot * 8
+            let tokens = Self.tokenMask(
+                masks: masks, height: maskHeight, width: maskWidth,
+                frames: start ..< min(start + window, frames), windowFrames: window)
+            guard tokens.contains(where: { $0 > 0.5 }) else {
+                states.append(nil)
+                weights.append(MLXArray.zeros([windowLatents, plane, 1]))
+                continue
+            }
+            let source = sourceScene[0..., 0..., slot ..< slot + windowLatents, 0..., 0...]
+            let windowSource = MLXArray(source.asArray(Float.self), source.shape)
+            let noise = ROIRefineInitialNoise(array: sceneNoise[slot ..< slot + windowLatents].reshaped([target, 128]))
+            if let referenceScene {
+                let slice = referenceScene[0..., 0..., slot ..< slot + windowLatents, 0..., 0...]
+                let windowReference = MLXArray(slice.asArray(Float.self), slice.shape)
+                states.append(try await pipeline.prepareROIDenoise(
+                    source: windowSource, reference: windowReference, tokenMask: tokens, shape: shape,
+                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false))
+            } else {
+                states.append(try await pipeline.prepareROIDenoise(
+                    source: windowSource, tokenMask: tokens, shape: shape,
+                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false))
+            }
+            let before = number == 0 ? 0 : starts[number - 1] + windowLatents - slot
+            let after = number == starts.count - 1 ? 0 : slot + windowLatents - starts[number + 1]
+            let ramp = (0 ..< windowLatents).map { j -> Float in
+                min(1, before > 0 ? Float(j + 1) / Float(before + 1) : 1,
+                    after > 0 ? Float(windowLatents - j) / Float(after + 1) : 1)
+            }
+            weights.append(MLXArray(ramp, [windowLatents, 1, 1])
+                * (MLXArray(tokens, [windowLatents, plane, 1]) .> 0.5).asType(.float32))
+            timing.refinedWindows += 1
+        }
+
+        // the weighted average of every drawn slot over the windows that draw it (zero weight where none does)
+        func average() -> (sum: MLXArray, weight: MLXArray) {
+            var sum = MLXArray.zeros([totalLatents, plane, 128])
+            var weight = MLXArray.zeros([totalLatents, plane, 1])
+            for (number, slot) in starts.enumerated() {
+                guard let state = states[number] else { continue }
+                let range = slot ..< slot + windowLatents
+                let w = weights[number]
+                sum[range] = sum[range] + state.latent[0 ..< target].reshaped([windowLatents, plane, 128]) * w
+                weight[range] = weight[range] + w
+            }
+            return (sum / MLX.maximum(weight, 1e-6), weight)
+        }
+        var mean = (sum: MLXArray.zeros([totalLatents, plane, 128]), weight: MLXArray.zeros([totalLatents, plane, 1]))
+        for step in 0 ..< (constants.sigmas.count - 1) {
+            for number in states.indices {
+                guard let state = states[number] else { continue }
+                states[number] = try await pipeline.roiDenoiseStep(state, step: step, constants: constants, dit: dit)
+            }
+            mean = average()
+            MLX.eval(mean.sum, mean.weight)
+            for (number, slot) in starts.enumerated() {
+                guard var state = states[number] else { continue }
+                let own = state.latent[0 ..< target].reshaped([windowLatents, plane, 128])
+                let shared = MLX.where(weights[number] .> 0, mean.sum[slot ..< slot + windowLatents], own)
+                state.latent = MLX.concatenated([shared.reshaped([target, 128]), state.latent[target...]], axis: 0)
+                MLX.eval(state.latent)
+                states[number] = state
+            }
+        }
+        timing.denoise = Date().timeIntervalSince(denoiseStart)
+
+        // drawn slots take the average; the rest keep the source scene
+        let sceneShape = VideoLatentShape.fromPixelDimensions(
+            batch: 1, channels: 128, frames: paddedFrames, height: video.dim(1), width: video.dim(2))
+        let sourceTokens = patchify(sourceScene).asType(.float32)[0].reshaped([totalLatents, plane, 128])
+        let stitchedTokens = MLX.where(mean.weight .> 0, mean.sum, sourceTokens)
+        let stitched = unpatchify(stitchedTokens.reshaped([1, totalLatents * plane, 128]), shape: sceneShape)
+        MLX.eval(stitched)
+
+        let decodeStart = Date()
+        let decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
+            .asType(.float32)[0 ..< frames]
+        MLX.eval(decoded)
+        timing.decode = Date().timeIntervalSince(decodeStart)
+        timing.compose = max(0, Date().timeIntervalSince(operationStart)
+            - timing.encode - timing.denoise - timing.decode)
+        return ROIRefineWindowsResult(frames: decoded, timing: timing)
+    }
+
+    /// Windows (start, frames) over a scene of `paddedFrames` (8n + 1): long windows stepping by
+    /// `window - condition`, the last aligned to the scene's end. With a `tail` length, frames left after a long
+    /// window that fit in a tail window together with the `condition` kept frames get that short window instead of
+    /// another full long one (which would redraw most of the previous window for a few new frames).
+    static func windowPlan(paddedFrames: Int, window: Int, condition: Int, tail: Int?) -> [(start: Int, frames: Int)] {
+        var plan = [(start: 0, frames: window)]
+        while plan.last!.start + plan.last!.frames < paddedFrames {
+            let end = plan.last!.start + plan.last!.frames
+            if let tail, tail < window, paddedFrames - end + condition <= tail {
+                plan.append((paddedFrames - tail, tail))
+                break
+            }
+            plan.append((min(plan.last!.start + window - condition, paddedFrames - window), window))
+        }
+        return plan
+    }
+
     /// The trainer's mask condition on the window: union of the mosaic over its frames, grown one token (32 px at
     /// the canvas, 16 px in these half-size masks), a token is generated unless more than half of it lies outside.
-    static func tokenMask(masks: [Float], height: Int, width: Int, frames: Range<Int>) -> [Float] {
+    static func tokenMask(
+        masks: [Float], height: Int, width: Int, frames: Range<Int>, windowFrames: Int = ROIRefineSession.windowFrames
+    ) -> [Float] {
         let plane = height * width, grow = 16, cell = 16
         let gridHeight = height / cell, gridWidth = width / cell
         var union = [Bool](repeating: false, count: plane)
@@ -524,10 +822,21 @@ public final class ROIRefineSession: @unchecked Sendable {
         return (0 ..< latentFrames).flatMap { _ in draw }
     }
 
+    /// A window of a (frames, height, width, 3) scene as (1, 3, 33, height, width), the last frame repeated past
+    /// the scene's end.
+    private static func windowClip(_ scene: MLXArray, start: Int, real: Int) -> MLXArray {
+        var clip = scene[start ..< start + real]
+        if real < windowFrames {
+            clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: windowFrames - real, axis: 0)])
+        }
+        return clip.transposed(3, 0, 1, 2)[.newAxis]
+    }
+
     /// One 33-frame window: clip (1, 3, 33, side, side) in -1...1 -> frames (33, side, side, 3) in 0...1.
-    private func refineWindow(clip: MLXArray, tokenMask: [Float], constants: ROIRefineConstants, seed: UInt64)
-        async throws -> ROIRefineWindowResult
-    {
+    /// `reference` (same layout): the appended reference when it differs from the clip (the structure guide).
+    private func refineWindow(
+        clip: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], constants: ROIRefineConstants, seed: UInt64
+    ) async throws -> ROIRefineWindowResult {
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
         let source: MLXArray
@@ -535,13 +844,20 @@ public final class ROIRefineSession: @unchecked Sendable {
         source = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
             .asType(.float32)
         MLX.eval(source)
+        var referenceLatent: MLXArray? = nil
+        if let reference {
+            referenceLatent = try await pipeline.encodeVideoLatents(
+                frames: vaeType.map { reference.asType($0) } ?? reference).asType(.float32)
+            MLX.eval(referenceLatent!)
+        }
         let encode = Date().timeIntervalSince(encodeStart)
 
         let latent: MLXArray
         let denoiseStart = Date()
         do {   // the encoded source is released before the decode
             latent = try await pipeline.denoiseROI(
-                source: source, tokenMask: tokenMask, shape: shape, constants: constants, dit: dit, seed: seed)
+                source: source, reference: referenceLatent, tokenMask: tokenMask, shape: shape,
+                constants: constants, dit: dit, seed: seed)
             MLX.eval(latent)
         }
         let denoise = Date().timeIntervalSince(denoiseStart)
@@ -646,5 +962,77 @@ struct AspectCanvas {
             total += w
         }
         return taps.map { ($0.key, Float($0.value / total)) }
+    }
+}
+
+/// The structure-only guide of mioh_sulphur_distil_structure_only_guide_v4: the BasicVSR++ restoration area-reduced
+/// to one sample per 8 canvas pixels (512 -> 64), blurred (OpenCV GaussianBlur, sigma 0.65, 5 taps, reflect-101)
+/// and brought back with OpenCV's bicubic (a = -0.75, replicated border). At 512 the Nyquist period is 16 px, so it
+/// carries silhouette, orientation, occlusion and broad shading but none of the fine detail the LoRA must draw.
+/// All three steps are linear and separable, so each axis is one (side, side) matrix.
+enum ROIStructureGuide {
+    static let cell = 8
+    static let sigma = 0.65
+
+    /// (frames, channels, height, width) -> the same shape, low-passed per axis.
+    static func apply(_ x: MLXArray) -> MLXArray {
+        let rows = MLXArray(matrix(side: x.dim(-2)), [x.dim(-2), x.dim(-2)])
+        let columns = MLXArray(matrix(side: x.dim(-1)), [x.dim(-1), x.dim(-1)])
+        return MLX.matmul(MLX.matmul(rows, x), columns.transposed())
+    }
+
+    /// Row-major (side, side): upsample . blur . reduce, for a side divisible by `cell`.
+    static func matrix(side: Int) -> [Float] {
+        precondition(side % cell == 0, "structure guide side \(side) is not a multiple of \(cell)")
+        let grid = side / cell
+        var reduce = [Double](repeating: 0, count: grid * side)       // (grid, side): INTER_AREA, integer factor
+        for g in 0 ..< grid {
+            for i in g * cell ..< (g + 1) * cell { reduce[g * side + i] = 1 / Double(cell) }
+        }
+        let radius = 2
+        let taps = (-radius ... radius).map { exp(-Double($0 * $0) / (2 * sigma * sigma)) }
+        let tapSum = taps.reduce(0, +)
+        var blur = [Double](repeating: 0, count: grid * grid)         // (grid, grid)
+        for g in 0 ..< grid {
+            for (k, d) in (-radius ... radius).enumerated() {
+                blur[g * grid + reflect101(g + d, count: grid)] += taps[k] / tapSum
+            }
+        }
+        var upsample = [Double](repeating: 0, count: side * grid)     // (side, grid): INTER_CUBIC
+        for o in 0 ..< side {
+            let position = (Double(o) + 0.5) / Double(cell) - 0.5
+            let base = Int(position.rounded(.down)), t = position - Double(base)
+            for k in -1 ... 2 {
+                upsample[o * grid + min(max(base + k, 0), grid - 1)] += cubic(Double(k) - t)
+            }
+        }
+        let blurred = multiply(blur, reduce, rows: grid, inner: grid, columns: side)
+        return multiply(upsample, blurred, rows: side, inner: grid, columns: side).map(Float.init)
+    }
+
+    private static func reflect101(_ i: Int, count: Int) -> Int {
+        guard count > 1 else { return 0 }
+        var i = i
+        while i < 0 || i >= count { i = i < 0 ? -i : 2 * (count - 1) - i }
+        return i
+    }
+
+    /// Keys' cubic convolution kernel with OpenCV's a = -0.75.
+    private static func cubic(_ x: Double) -> Double {
+        let a = -0.75, x = abs(x)
+        if x <= 1 { return ((a + 2) * x - (a + 3)) * x * x + 1 }
+        if x < 2 { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a }
+        return 0
+    }
+
+    private static func multiply(_ a: [Double], _ b: [Double], rows: Int, inner: Int, columns: Int) -> [Double] {
+        var out = [Double](repeating: 0, count: rows * columns)
+        for r in 0 ..< rows {
+            for k in 0 ..< inner where a[r * inner + k] != 0 {
+                let w = a[r * inner + k]
+                for c in 0 ..< columns { out[r * columns + c] += w * b[k * columns + c] }
+            }
+        }
+        return out
     }
 }
