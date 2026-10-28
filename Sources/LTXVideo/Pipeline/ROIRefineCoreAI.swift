@@ -105,6 +105,7 @@ struct ROIDenoiseWindow: @unchecked Sendable {
 /// same for every group within a denoising step.
 @available(macOS 27.0, *)
 final class CoreAIDiTGroups: @unchecked Sendable {
+    private static let profileGroups = ProcessInfo.processInfo.environment["LTX_ROI_PROFILE_GROUPS"] == "1"
     private struct Group {
         let function: InferenceFunction
         let saltName: String
@@ -334,7 +335,14 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                 }
                 ROIParityTrace.save(String(format: "%@-group%02d-inputs", ROIParityTrace.groupLabel!, layers[0]), arrays)
             }
+            let profileStart = Self.profileGroups ? Date() : nil
             var result = try await group.function.run(inputs: inputs)
+            if let profileStart {
+                let seconds = Date().timeIntervalSince(profileStart)
+                FileHandle.standardError.write(Data(String(format:
+                    "roi-dit-profile step=%d group=%d layers=%d stg=%d seconds=%.6f\n",
+                    step, layers[0], layers.count, skipSelfAttention ? 1 : 0, seconds).utf8))
+            }
             guard let output = result.remove("x_out")?.ndArray else {
                 throw LTXError.invalidConfiguration("Core AI DiT group returned no x_out")
             }

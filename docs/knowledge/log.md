@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Decision**: [Eight-layer ROI DiT group trial](decisions/roi-coreai-eight-layer-group-trial.md)
+  — isolated first-eight-layer fusion was slower and changed output; added optional per-group inference timing.
+
 * **Decision**: [Reuse Core AI inputs across guidance passes](decisions/roi-coreai-input-reuse.md)
   — tested input and modulation caching: output identical, no throughput gain; reverted runtime changes and retained experiment patch in mioh.
 

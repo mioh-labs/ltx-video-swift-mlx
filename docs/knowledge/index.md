@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [Eight-layer ROI DiT group trial](decisions/roi-coreai-eight-layer-group-trial.md) - slower in the measured case and numerically different; retain four-layer groups
+
 * [Core AI input reuse experiment](decisions/roi-coreai-input-reuse.md) - byte-identical outputs but no throughput improvement; candidate reverted
 
 * [Frame cap = 481, derived from the RoPE range](decisions/frame-cap-481-rope-range.md) - temporal RoPE coordinates are seconds normalized by maxPos[0] = 20 s; 481 frames = 20 s at 24 fps
