@@ -92,6 +92,13 @@ public final class ROIRefineSession: @unchecked Sendable {
     static let tailWindowEnabled = ProcessInfo.processInfo.environment["LTX_ROI_TAIL_WINDOW"] != "0"
     /// Minimum overlap between neighbouring windows; the windows are then spread evenly over the scene.
     public static let windowOverlap = 4
+    /// How far a window's drawn region reaches past its mosaic union, in canvas pixels. Real detections sit inside
+    /// the mosaic by up to a block (~30-40 source px), and mioh composites the refined crop a margin past the mask, so
+    /// 64 (two tokens) is drawn; the trainer grew 24-48 px. LTX_ROI_MASK_GROW sets it (rounded down to even, >= 2).
+    static let maskGrowPixels: Int = {
+        let value = ProcessInfo.processInfo.environment["LTX_ROI_MASK_GROW"].flatMap(Int.init) ?? 64
+        return max(2, value / 2 * 2)
+    }()
     /// Frames a window takes over from the previous one as kept tokens (1 = one latent frame, 9 = two). 0 = the
     /// older independent windows with a cross-fade. LTX_ROI_CONDITION_FRAMES overrides it.
     public static let conditionFrames: Int = {
@@ -133,6 +140,20 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// VAE compute type (nil: float32).
     private let vaeType: DType?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
+    /// Debug: LTX_ROI_DUMP_DIR writes each independent (cross-faded) window's DiT inputs and output and each
+    /// scene's stitched canvas as raw RGB bytes, so an external sampler can redraw the same windows.
+    private let dumpDirectory = ProcessInfo.processInfo.environment["LTX_ROI_DUMP_DIR"]
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    private var dumpScene = 0
+    private let parityDirectory = ProcessInfo.processInfo.environment["LTX_ROI_PARITY_DIR"]
+        .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    private var parityWindowsLeft = ProcessInfo.processInfo.environment["LTX_ROI_PARITY_WINDOWS"]
+        .flatMap(Int.init) ?? 1
+    private var parityWindowNumber = 0
+    /// v5 packs ("reference": "composite"): the appended reference is the mosaic crop outside the guide region and
+    /// the structure guide inside it, and every token of a window with mosaic is drawn (no mask condition), as the
+    /// unmasked v5 LoRA was trained.
+    private let compositeReference: Bool
 
     public init(pack: URL) async throws {
         self.pack = pack
@@ -140,6 +161,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         let manifest = try JSONSerialization.jsonObject(
             with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
         promptEmbeddingSHA256 = manifest["promptEmbeddingSHA256"] as? String
+        compositeReference = manifest["reference"] as? String == "composite"
         if manifest["inputMode"] as? String == "structure-guide",
            promptEmbeddingSHA256?.count != 64 {
             throw LTXError.invalidConfiguration(
@@ -260,6 +282,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     ) async throws -> [Float16] {
         let totalStart = Date()
         let prepareStart = totalStart
+        if dumpDirectory != nil { dumpScene += 1 }
         guard frames > 0, let side = Self.squareSide(restored.count, frames: frames, channels: 3),
             let maskSide = Self.squareSide(masks.count, frames: frames, channels: 1)
         else {
@@ -291,11 +314,17 @@ public final class ROIRefineSession: @unchecked Sendable {
             edges: false
         ).asArray(Float.self)
         // the guide is low-passed at the canvas, where the trainer made it (512 -> 64 -> 512)
-        let reference = structureGuide.map { guide in
+        var reference = structureGuide.map { guide in
             ROIStructureGuide.apply(shape.toCanvas(
                 MLXArray(guide, [frames, 3, guideSide!, guideSide!]).asType(.float32),
                 canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
             )).transposed(0, 2, 3, 1) * 2 - 1
+        }
+        if compositeReference, let guide = reference {
+            let region = Self.guideRegion(masks: canvasMasks, height: maskHeight, width: maskWidth, frames: frames)
+            let canvasRegion = MLX.repeated(MLX.repeated(
+                MLXArray(region, [frames, maskHeight, maskWidth, 1]), count: 2, axis: 1), count: 2, axis: 2)
+            reference = MLX.where(canvasRegion .> 0.5, guide, video)
         }
         MLX.eval(video)
         if let reference { MLX.eval(reference) }
@@ -317,6 +346,15 @@ public final class ROIRefineSession: @unchecked Sendable {
             : try await blendedWindows(video: video, reference: reference, masks: canvasMasks,
                                        maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
                                        constants: constants, seed: seed)
+        if let dumpDirectory {
+            let scene = dumpDirectory.appendingPathComponent(String(format: "scene-%03d", dumpScene))
+            try FileManager.default.createDirectory(at: scene, withIntermediateDirectories: true)
+            try Self.dumpFrames(windows.frames, to: scene.appendingPathComponent("canvas.rgb"))
+            try Self.dumpJSON([
+                "frames": frames, "height": canvas.height, "width": canvas.width, "aspect": aspect, "fps": fps,
+                "outputSide": outputSide, "window": Self.windowFrames, "overlap": Self.windowOverlap,
+            ], to: scene.appendingPathComponent("scene.json"))
+        }
         let composeStart = Date()
         var result = shape.fromCanvas(
             windows.frames.transposed(0, 3, 1, 2), canvasHeight: canvas.height,
@@ -329,6 +367,17 @@ public final class ROIRefineSession: @unchecked Sendable {
         windows.timing.total = Date().timeIntervalSince(totalStart)
         lastSceneTiming = windows.timing
         return output
+    }
+
+    /// (frames, height, width, 3) in 0...1 -> raw RGB bytes.
+    private static func dumpFrames(_ frames: MLXArray, to url: URL) throws {
+        let bytes = MLX.clip(MLX.round(frames * 255), min: 0, max: 255).asType(.uint8)
+        MLX.eval(bytes)
+        try Data(bytes.asArray(UInt8.self)).write(to: url)
+    }
+
+    private static func dumpJSON(_ object: [String: Any], to url: URL) throws {
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: url)
     }
 
     /// The side of `frames` square planes of `channels` channels held in `count` values, or nil.
@@ -369,7 +418,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             if real < window {   // short scene: repeat the last frame, keep only the real ones
                 clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
             }
-            let tokens = Self.tokenMask(
+            let tokens = drawnTokens(
                 masks: masks, height: maskHeight, width: maskWidth, frames: start ..< start + real)
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
@@ -381,6 +430,26 @@ public final class ROIRefineSession: @unchecked Sendable {
                 result = refined.frames[0 ..< real]
             } else {
                 result = (clip[0 ..< real] + 1) / 2   // no mosaic in this window: pass the input through
+            }
+            if let dumpDirectory {
+                let directory = dumpDirectory.appendingPathComponent(
+                    String(format: "scene-%03d/window-%02d", dumpScene, number))
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try Self.dumpFrames((clip + 1) / 2, to: directory.appendingPathComponent("clip.rgb"))
+                if let reference {
+                    var guide = reference[start ..< start + real]
+                    if real < window {
+                        guide = MLX.concatenated([
+                            guide, MLX.repeated(guide[(real - 1) ..< real], count: window - real, axis: 0),
+                        ])
+                    }
+                    try Self.dumpFrames((guide + 1) / 2, to: directory.appendingPathComponent("reference.rgb"))
+                }
+                try Self.dumpFrames(result, to: directory.appendingPathComponent("output.rgb"))
+                try Self.dumpJSON([
+                    "start": start, "real": real, "frames": window, "seed": Int(seed &+ UInt64(start)),
+                    "tokens": tokens.map { Int($0) }, "drawn": tokens.contains(where: { $0 > 0.5 }),
+                ], to: directory.appendingPathComponent("window.json"))
             }
             // linear cross-fade over each actual overlap; full weight elsewhere and at the scene's ends
             let before = number == 0 ? 0 : starts[number - 1] + window - start
@@ -432,7 +501,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             if real < window {   // short scene: repeat the last frame, keep only the real ones
                 clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
             }
-            var tokens = Self.tokenMask(
+            var tokens = drawnTokens(
                 masks: masks, height: maskHeight, width: maskWidth, frames: start ..< start + real)
             if fresh > 0 {
                 let perLatent = tokens.count / ((window - 1) / 8 + 1)
@@ -550,7 +619,7 @@ public final class ROIRefineSession: @unchecked Sendable {
 
             let real = min(length, max(1, frames - start))
             let tokenEnd = min(start + real, frames)
-            var tokens = Self.tokenMask(
+            var tokens = drawnTokens(
                 masks: masks, height: maskHeight, width: maskWidth, frames: start ..< tokenEnd, windowFrames: length)
             if number > 0 {
                 let perLatent = tokens.count / windowLatents
@@ -683,7 +752,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         var weights: [MLXArray] = []   // (windowLatents, plane, 1): ramp x drawn
         for (number, slot) in starts.enumerated() {
             let start = slot * 8
-            let tokens = Self.tokenMask(
+            let tokens = drawnTokens(
                 masks: masks, height: maskHeight, width: maskWidth,
                 frames: start ..< min(start + window, frames), windowFrames: window)
             guard tokens.contains(where: { $0 > 0.5 }) else {
@@ -783,12 +852,61 @@ public final class ROIRefineSession: @unchecked Sendable {
         return plan
     }
 
-    /// The trainer's mask condition on the window: union of the mosaic over its frames, grown one token (32 px at
-    /// the canvas, 16 px in these half-size masks), a token is generated unless more than half of it lies outside.
+    /// `tokenMask`, or for a composite-reference pack every token once the window has any mosaic.
+    private func drawnTokens(
+        masks: [Float], height: Int, width: Int, frames: Range<Int>, windowFrames: Int = ROIRefineSession.windowFrames
+    ) -> [Float] {
+        let tokens = Self.tokenMask(masks: masks, height: height, width: width, frames: frames,
+                                    windowFrames: windowFrames)
+        return compositeReference && tokens.contains(where: { $0 > 0.5 })
+            ? [Float](repeating: 1, count: tokens.count) : tokens
+    }
+
+    /// Per frame, where a composite reference shows the guide: the mosaic of the 33 frames centred on it (the v5
+    /// training clip's union) grown 16 px in these half-size masks (32 px at the canvas, the v5 held-out samples).
+    static func guideRegion(masks: [Float], height: Int, width: Int, frames: Int) -> [Float] {
+        let plane = height * width, reach = 16, grow = 16
+        // per-pixel running count of mosaic frames, so each frame's 33-frame union is one subtraction
+        var counts = [Int32](repeating: 0, count: (frames + 1) * plane)
+        for frame in 0 ..< frames {
+            for p in 0 ..< plane {
+                counts[(frame + 1) * plane + p] = counts[frame * plane + p] + (masks[frame * plane + p] > 0.5 ? 1 : 0)
+            }
+        }
+        var region = [Float](repeating: 0, count: frames * plane)
+        var union = [Int32](repeating: 0, count: plane), rows = [Int32](repeating: 0, count: plane)
+        for frame in 0 ..< frames {
+            let low = max(0, frame - reach), high = min(frames, frame + reach + 1)
+            for p in 0 ..< plane { union[p] = counts[high * plane + p] - counts[low * plane + p] > 0 ? 1 : 0 }
+            // square dilation by `grow`, separable, each pass a running sum along the line
+            for y in 0 ..< height {
+                var sum: Int32 = 0
+                for x in 0 ..< min(width, grow) { sum += union[y * width + x] }
+                for x in 0 ..< width {
+                    if x + grow < width { sum += union[y * width + x + grow] }
+                    if x - grow - 1 >= 0 { sum -= union[y * width + x - grow - 1] }
+                    rows[y * width + x] = sum
+                }
+            }
+            for x in 0 ..< width {
+                var sum: Int32 = 0
+                for y in 0 ..< min(height, grow) { sum += rows[y * width + x] }
+                for y in 0 ..< height {
+                    if y + grow < height { sum += rows[(y + grow) * width + x] }
+                    if y - grow - 1 >= 0 { sum -= rows[(y - grow - 1) * width + x] }
+                    region[frame * plane + y * width + x] = sum > 0 ? 1 : 0
+                }
+            }
+        }
+        return region
+    }
+
+    /// The trainer's mask condition on the window: union of the mosaic over its frames, grown `maskGrowPixels` (by default 64 px at
+    /// the canvas, 32 px in these half-size masks), a token is generated unless more than half of it lies outside.
     static func tokenMask(
         masks: [Float], height: Int, width: Int, frames: Range<Int>, windowFrames: Int = ROIRefineSession.windowFrames
     ) -> [Float] {
-        let plane = height * width, grow = 16, cell = 16
+        let plane = height * width, grow = maskGrowPixels / 2, cell = 16
         let gridHeight = height / cell, gridWidth = width / cell
         var union = [Bool](repeating: false, count: plane)
         for frame in frames {
@@ -839,6 +957,29 @@ public final class ROIRefineSession: @unchecked Sendable {
     ) async throws -> ROIRefineWindowResult {
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
+        // Debug: the first LTX_ROI_PARITY_WINDOWS (default 1) windows write every stage under LTX_ROI_PARITY_DIR
+        let parity = parityDirectory.flatMap { directory -> URL? in
+            guard parityWindowsLeft > 0 else { return nil }
+            parityWindowsLeft -= 1
+            parityWindowNumber += 1
+            return directory.appendingPathComponent(String(format: "window-%02d", parityWindowNumber))
+        }
+        ROIParityTrace.directory = parity
+        defer { ROIParityTrace.directory = nil }
+        if let parity {
+            var inputs: [String: MLXArray] = ["clip": clip.asType(.float16), "token_mask": MLXArray(tokenMask),
+                                              "context": constants["context"]]
+            if let reference { inputs["reference"] = reference.asType(.float16) }
+            if let negative = constants.arrays["context_negative"] { inputs["context_negative"] = negative }
+            ROIParityTrace.save("inputs", inputs)
+            let guidance = ROIRefineGuidance.current
+            try JSONSerialization.data(withJSONObject: [
+                "seed": Int(seed), "sigmas": constants.sigmas.map(Double.init), "cfg": Double(guidance.cfg),
+                "stg": Double(guidance.stg), "rescale": Double(guidance.rescale), "constants": constants.path,
+                "frames": clip.dim(2), "height": clip.dim(3), "width": clip.dim(4),
+                "compositeReference": compositeReference,
+            ], options: [.sortedKeys]).write(to: parity.appendingPathComponent("meta.json"))
+        }
         let source: MLXArray
         let encodeStart = Date()
         source = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
@@ -851,6 +992,9 @@ public final class ROIRefineSession: @unchecked Sendable {
             MLX.eval(referenceLatent!)
         }
         let encode = Date().timeIntervalSince(encodeStart)
+        var encoded = ["source": source]
+        if let referenceLatent { encoded["reference"] = referenceLatent }
+        ROIParityTrace.save("encode", encoded)
 
         let latent: MLXArray
         let denoiseStart = Date()
@@ -866,6 +1010,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)
         MLX.eval(frames)
         let decode = Date().timeIntervalSince(decodeStart)
+        ROIParityTrace.save("final", ["latent": latent, "frames": frames.asType(.float16)])
         // No Memory.clearCache() here: source/latent/frames would still be referenced, so nothing would be
         // released. The window loops clear the cache at the start of the next window, once this one's arrays
         // are gone.

@@ -111,4 +111,17 @@ struct ROIRefineCanvasTests {
         #expect(tokens.count == 5 * 8 * 16)
         #expect(tokens.allSatisfy { $0 == 1 })
     }
+
+    @Test @available(macOS 27.0, *)
+    func guideRegionGrowsTheCentredUnion() {
+        // one mosaic pixel at (32, 32) on frame 0 of 40: frames 0...16 show it grown 16 px, later frames do not
+        let height = 64, width = 64, frames = 40
+        var masks = [Float](repeating: 0, count: frames * height * width)
+        masks[32 * width + 32] = 1
+        let region = ROIRefineSession.guideRegion(masks: masks, height: height, width: width, frames: frames)
+        func at(_ frame: Int, _ y: Int, _ x: Int) -> Float { region[frame * height * width + y * width + x] }
+        #expect(at(16, 16, 16) == 1 && at(16, 48, 48) == 1)
+        #expect(at(16, 15, 32) == 0 && at(16, 32, 49) == 0)
+        #expect(at(17, 32, 32) == 0)
+    }
 }

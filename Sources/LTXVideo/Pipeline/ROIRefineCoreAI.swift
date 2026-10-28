@@ -58,6 +58,26 @@ public struct ROIRefineGuidance: Equatable, Sendable {
     }()
 }
 
+/// Debug (LTX_ROI_PARITY_DIR): while the server sets `directory` for a window, the sampler writes its initial noise
+/// and every step's DiT outputs there as float32 safetensors (float16 arrays stay float16), for a step-by-step
+/// comparison with ltx-trainer.
+enum ROIParityTrace {
+    nonisolated(unsafe) static var directory: URL?
+    /// Set around one step's conditional pass: every DiT group's output (target rows) is written as <label>-groupNN.
+    nonisolated(unsafe) static var groupLabel: String?
+
+    static func save(_ name: String, _ arrays: [String: MLXArray]) {
+        guard let directory else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try MLX.save(arrays: arrays.mapValues { $0.dtype == .float16 ? $0 : $0.asType(.float32) },
+                         url: directory.appendingPathComponent("\(name).safetensors"))
+        } catch {
+            FileHandle.standardError.write(Data("roi-refine: parity trace \(name) not written: \(error)\n".utf8))
+        }
+    }
+}
+
 /// Immutable hand-off of one window from a scene-wide noise timeline into the
 /// pipeline actor. MLXArray does not declare Sendable; this value is read-only.
 struct ROIRefineInitialNoise: @unchecked Sendable {
@@ -304,11 +324,30 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             }
             inputs[group.saltName] = NDArray(scalars: [Float](repeating: 0, count: group.saltWidth),
                                              shape: [group.saltWidth])
+            // Debug: LTX_ROI_PARITY_GROUP_IO=L writes everything the group starting at layer L takes and returns
+            let groupIO = ROIParityTrace.groupLabel != nil && !skipSelfAttention
+                && ProcessInfo.processInfo.environment["LTX_ROI_PARITY_GROUP_IO"].flatMap(Int.init) == layers[0]
+            if groupIO {
+                var arrays: [String: MLXArray] = [:]
+                for (name, value) in inputs where !name.hasPrefix("salt_") {
+                    arrays[name] = try Self.mlx(value, shape: value.shape)
+                }
+                ROIParityTrace.save(String(format: "%@-group%02d-inputs", ROIParityTrace.groupLabel!, layers[0]), arrays)
+            }
             var result = try await group.function.run(inputs: inputs)
             guard let output = result.remove("x_out")?.ndArray else {
                 throw LTXError.invalidConfiguration("Core AI DiT group returned no x_out")
             }
             hidden = output
+            if groupIO {
+                ROIParityTrace.save(String(format: "%@-group%02d-output", ROIParityTrace.groupLabel!, layers[0]),
+                                    ["x_out": try Self.mlx(output, shape: start.shape)])
+            }
+            if let label = ROIParityTrace.groupLabel, !skipSelfAttention {   // target rows (the first half), float16
+                let x = try Self.mlx(output, shape: start.shape)
+                ROIParityTrace.save(String(format: "%@-group%02d", label, layers[0]),
+                                    ["x": x[0 ..< x.dim(0) / 2].asType(.float16)])
+            }
         }
         return hidden
     }
@@ -635,6 +674,10 @@ extension LTXPipeline {
         let rowSelect = MLX.stacked([draw, .!draw], axis: 1).asType(.float32)    // row 0 = sigma, row 1 = 0
         let latent = MLX.where(draw2d, MLXArray(sigmas[0]) * noise + MLXArray(1 - sigmas[0]) * clean, clean)
         MLX.eval(latent, rowSelect)
+        ROIParityTrace.save("prepare", [
+            "noise": noise, "clean": clean, "draw": draw.asType(.float32), "latent": latent,
+            "sigmas": MLXArray(sigmas),
+        ])
         return ROIDenoiseWindow(
             shape: shape, sourceTokens: sourceTokens, clean: clean, draw2d: draw2d, rowSelect: rowSelect,
             subset: subset, rope: rope, latent: latent)
@@ -675,6 +718,7 @@ extension LTXPipeline {
             let sigma = sigmas[step], next = sigmas[step + 1]
             // with STG the conditional and perturbed passes share every group before the first STG block
             let conditional: MLXArray, perturbed: MLXArray?
+            if ROIParityTrace.directory != nil, step == 0 { ROIParityTrace.groupLabel = "step-00" }
             if guidance.stg != 0 {
                 let pair = try await dit.conditionalAndPerturbed(
                     x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
@@ -687,6 +731,9 @@ extension LTXPipeline {
                 conditional = try await velocity()
                 perturbed = nil
             }
+            ROIParityTrace.groupLabel = nil
+            var trace: [String: MLXArray] = ["latent_in": latent, "conditional": conditional, "x_embed": x]
+            if let perturbed { trace["perturbed"] = perturbed }
             if guidance.isActive {
                 // As ltx-core's MultiModalGuider on the x0 predictions (x0 = x - sigma * v on drawn tokens; kept and
                 // reference tokens are their own x0): cond + (cfg - 1)(cond - neg) + stg (cond - perturbed), then
@@ -696,7 +743,9 @@ extension LTXPipeline {
                 let condX0 = x0(conditional)
                 var guided = condX0
                 if guidance.cfg != 1 {
-                    guided = guided + MLXArray(guidance.cfg - 1) * (condX0 - x0(try await velocity(negative: true)))
+                    let negative = try await velocity(negative: true)
+                    trace["negative"] = negative
+                    guided = guided + MLXArray(guidance.cfg - 1) * (condX0 - x0(negative))
                 }
                 if let perturbed {
                     guided = guided + MLXArray(guidance.stg) * (condX0 - x0(perturbed))
@@ -706,12 +755,15 @@ extension LTXPipeline {
                     guided = guided * (MLXArray(guidance.rescale) * factor + MLXArray(1 - guidance.rescale))
                 }
                 guided = MLX.where(draw2d, guided, clean)
+                trace["guided_x0"] = guided
                 // Euler from the guided x0: x_next = x0 + (next / sigma)(x - x0); at next = 0 it is x0 itself.
                 latent = MLX.where(draw2d, guided + MLXArray(next / sigma) * (latent - guided), clean)
             } else {
                 latent = MLX.where(draw2d, latent + MLXArray(next - sigma) * conditional, clean)
             }
             MLX.eval(latent)
+            trace["latent_out"] = latent
+            ROIParityTrace.save(String(format: "step-%02d", step), trace)
         }
         var next = window
         next.latent = latent
