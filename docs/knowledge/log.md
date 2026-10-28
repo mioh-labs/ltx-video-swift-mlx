@@ -1,5 +1,10 @@
 # Directory Update Log
 
+## 2026-10-29
+
+* **Decision**: [Reuse Core AI inputs across guidance passes](decisions/roi-coreai-input-reuse.md)
+  — tested input and modulation caching: output identical, no throughput gain; reverted runtime changes and retained experiment patch in mioh.
+
 ## 2026-10-24
 
 * **Creation**: [Conv VAE temporal tiles overlap by 8(n-1)+1 pixel frames](/docs/knowledge/pitfalls/vae-temporal-tile-overlap-frame-count.md)

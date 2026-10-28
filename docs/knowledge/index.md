@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [Core AI input reuse experiment](decisions/roi-coreai-input-reuse.md) - byte-identical outputs but no throughput improvement; candidate reverted
+
 * [Frame cap = 481, derived from the RoPE range](decisions/frame-cap-481-rope-range.md) - temporal RoPE coordinates are seconds normalized by maxPos[0] = 20 s; 481 frames = 20 s at 24 fps
 * [Speech-window thresholds](decisions/speech-window-noise-floor.md) - absolute floor + credible noise-floor offset; peak-relative was tried and rejected
 * [LipDub fusion reuse policy](decisions/lipdub-fusion-reuse-policy.md) - identity by canonical path + mtime, guards instead of unfuse
