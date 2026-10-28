@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Measurement**: [ROI DiT component timings](decisions/roi-coreai-component-timings.md)
+  — FFN and attention dominate isolated layer timings; small cached-K/V and chunked-FFN gains came with numerical differences and were not deployed.
+
 * **Decision**: [Eight-layer ROI DiT group trial](decisions/roi-coreai-eight-layer-group-trial.md)
   — isolated first-eight-layer fusion was slower and changed output; added optional per-group inference timing.
 

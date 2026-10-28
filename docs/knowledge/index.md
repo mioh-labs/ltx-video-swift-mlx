@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [ROI DiT component timings](decisions/roi-coreai-component-timings.md) - isolated FFN/attention/LoRA measurements; cached K/V and FFN chunking change numerical output
+
 * [Eight-layer ROI DiT group trial](decisions/roi-coreai-eight-layer-group-trial.md) - slower in the measured case and numerically different; retain four-layer groups
 
 * [Core AI input reuse experiment](decisions/roi-coreai-input-reuse.md) - byte-identical outputs but no throughput improvement; candidate reverted
