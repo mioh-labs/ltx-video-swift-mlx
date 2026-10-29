@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Workaround**: [VAE decoder ANE layout](decisions/roi-vae-ane-layout-workaround.md)
+  — opt-in rank-4 PixelNorm and pixel shuffle preserve PyTorch output and improve full ANE decoder correlation from near zero to 0.999725; production integration not performed.
+
 * **Measurement**: [ROI ANE placement probes](decisions/roi-ane-placement-probes.md)
   — tested MiniMax-style explicit allowed-device restrictions and Core ML GPU-excluded plans; no correct isolated ANE offload demonstrated.
 
