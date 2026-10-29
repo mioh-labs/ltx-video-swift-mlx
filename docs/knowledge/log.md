@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Measurement**: [ROI ANE placement probes](decisions/roi-ane-placement-probes.md)
+  — tested MiniMax-style explicit allowed-device restrictions and Core ML GPU-excluded plans; no correct isolated ANE offload demonstrated.
+
 * **Measurement**: [Core AI / MLX / Core ML comparison](decisions/roi-coreai-mlx-coreml-comparison.md)
   — tested identical saved inputs with eager/compiled MLX and Core ML fp16/fp32; none beat Core AI on a complete isolated layer.
 

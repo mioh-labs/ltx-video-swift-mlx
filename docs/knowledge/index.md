@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [ROI ANE placement probes](decisions/roi-ane-placement-probes.md) - outer ANE-only DiT options still show GPU activity; VAE ANE execution differs severely from GPU output
+
 * [Core AI / MLX / Core ML layer comparison](decisions/roi-coreai-mlx-coreml-comparison.md) - isolated full-layer results favor the current Core AI path; precision and runtime-version limits apply
 
 * [ROI DiT component timings](decisions/roi-coreai-component-timings.md) - isolated FFN/attention/LoRA measurements; cached K/V and FFN chunking change numerical output
