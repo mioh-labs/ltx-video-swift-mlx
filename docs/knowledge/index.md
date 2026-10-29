@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [Core AI / MLX / Core ML layer comparison](decisions/roi-coreai-mlx-coreml-comparison.md) - isolated full-layer results favor the current Core AI path; precision and runtime-version limits apply
+
 * [ROI DiT component timings](decisions/roi-coreai-component-timings.md) - isolated FFN/attention/LoRA measurements; cached K/V and FFN chunking change numerical output
 
 * [Eight-layer ROI DiT group trial](decisions/roi-coreai-eight-layer-group-trial.md) - slower in the measured case and numerically different; retain four-layer groups

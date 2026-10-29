@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Measurement**: [Core AI / MLX / Core ML comparison](decisions/roi-coreai-mlx-coreml-comparison.md)
+  — tested identical saved inputs with eager/compiled MLX and Core ML fp16/fp32; none beat Core AI on a complete isolated layer.
+
 * **Measurement**: [ROI DiT component timings](decisions/roi-coreai-component-timings.md)
   — FFN and attention dominate isolated layer timings; small cached-K/V and chunked-FFN gains came with numerical differences and were not deployed.
 
