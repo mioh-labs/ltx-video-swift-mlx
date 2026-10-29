@@ -5,6 +5,23 @@ import ArgumentParser
 import Foundation
 import LTXVideo
 
+struct ROIVAEDecodeBenchmark: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "roi-vae-decode-benchmark",
+        abstract: "Replay saved latents through the production bf16 MLX VAE decoder (experimental)")
+    @Option(name: .long) var vae: String
+    @Option(name: .long) var latents: String
+    @Option(name: .long) var output: String
+    @Option(name: .long) var repeats: Int = 2
+    mutating func run() async throws {
+        var memory = MemoryOptimizationConfig.light
+        memory.vaeTemporalTileSize = 8
+        memory.vaeTemporalTileOverlap = 1
+        let pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
+        try await pipeline.loadVideoVAEOnly(path: vae)
+        try await pipeline.benchmarkROIVideoDecoder(latentsPath: latents, outputDirectory: output, repeats: repeats)
+    }
+}
+
 /// One clip to refine, as written in the --jobs JSON: the restored crop, its latent-grid token mask (raw
 /// little-endian Float32, F*H*W values, 1 = draw), where to write, and the sigma schedule.
 struct ROIRefineJobSpec: Decodable {

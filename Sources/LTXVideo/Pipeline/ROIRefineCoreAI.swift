@@ -532,6 +532,35 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
 }
 
 extension LTXPipeline {
+    /// Isolated decoder parity check using the production MLX decode funnel.
+    public func benchmarkROIVideoDecoder(latentsPath: String, outputDirectory: String, repeats: Int) throws {
+        let latents = try loadArrays(url: URL(fileURLWithPath: latentsPath))
+        let directory = URL(fileURLWithPath: outputDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var report: [String: [Double]] = [:]
+        for name in latents.keys.sorted() {
+            let latent = latents[name]!.asType(.bfloat16)
+            MLX.eval(latent)
+            var frames = MLXArray.zeros([0])
+            var times: [Double] = []
+            for index in 0..<(max(1, repeats) + 1) {
+                let start = Date()
+                frames = decodeFrames(latent: latent)
+                MLX.eval(frames)
+                let elapsed = Date().timeIntervalSince(start)
+                if index > 0 { times.append(elapsed) }
+                print("mlx-decode case=\(name) run=\(index) seconds=\(elapsed)")
+                fflush(stdout)
+            }
+            try MLX.save(arrays: ["frames": frames.asType(.float32)],
+                         url: directory.appendingPathComponent(name + ".safetensors"))
+            report[name] = times
+            Memory.clearCache()
+        }
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: directory.appendingPathComponent("timing.json"))
+    }
+
     /// VAE normalization statistics used by the latent spatial upscaler.
     func roiRefineLatentStatistics() throws -> (mean: MLXArray, standardDeviation: MLXArray) {
         guard let decoder = vaeDecoder else {

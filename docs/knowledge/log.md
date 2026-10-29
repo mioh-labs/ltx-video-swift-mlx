@@ -2,6 +2,9 @@
 
 ## 2026-10-29
 
+* **Validation**: [VAE ANE parity and optimization](decisions/roi-vae-ane-validation-and-optimization.md)
+  — compared production Swift MLX on three temporal probes, tested GPU/ANE overlap, two Conv2d decompositions and fixed-shape compilation hints; retained MLX production path.
+
 * **Workaround**: [VAE decoder ANE layout](decisions/roi-vae-ane-layout-workaround.md)
   — opt-in rank-4 PixelNorm and pixel shuffle preserve PyTorch output and improve full ANE decoder correlation from near zero to 0.999725; production integration not performed.
 

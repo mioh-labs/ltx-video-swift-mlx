@@ -23,6 +23,8 @@ or re-litigated.
 
 # Decisions
 
+* [VAE ANE validation and optimization trials](decisions/roi-vae-ane-validation-and-optimization.md) - production MLX is ~5x faster in isolated decode; overlap and tested ANE optimizations do not justify deployment
+
 * [VAE decoder ANE layout workaround](decisions/roi-vae-ane-layout-workaround.md) - rank-4 normalization and pixel shuffle fix catastrophic decoder discrepancy; experimental fp16 offload candidate
 
 * [ROI ANE placement probes](decisions/roi-ane-placement-probes.md) - outer ANE-only DiT options still show GPU activity; VAE ANE execution differs severely from GPU output
