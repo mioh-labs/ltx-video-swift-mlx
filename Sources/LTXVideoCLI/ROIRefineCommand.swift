@@ -267,6 +267,7 @@ struct ROIRefineSceneRequest: Decodable {
     /// raw Float16 like `restored`: the BasicVSR++ crop for a structure-only guide pack. With it, `restored` holds
     /// the original mosaic crop and the server derives the low-passed reference from this one.
     let structureGuide: String?
+    let preserveRestoration: Bool?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -284,7 +285,12 @@ struct ROIRefineServer: AsyncParsableCommand {
         if debug { LTXDebug.enableDebugMode() }
         guard #available(macOS 27.0, *) else { throw ValidationError("roi-refine-server needs macOS 27 (Core AI)") }
         let start = Date()
-        let session = try await ROIRefineSession(pack: URL(fileURLWithPath: pack))
+        let packURL = URL(fileURLWithPath: pack)
+        if ROIRefineDedicatedSession.isDedicated(pack: packURL) {
+            try await serveDedicated(pack: packURL, start: start)
+            return
+        }
+        let session = try await ROIRefineSession(pack: packURL)
         print(String(format: "ready %.1f", Date().timeIntervalSince(start)))
         fflush(stdout)
         while let line = readLine() {
@@ -316,6 +322,41 @@ struct ROIRefineServer: AsyncParsableCommand {
                     + " guide=\(guide == nil ? "off" : "on")"
                     + " cfg=\(ROIRefineGuidance.current.cfg) stg=\(ROIRefineGuidance.current.stg)"
                     + " rescale=\(ROIRefineGuidance.current.rescale)")
+            } catch {
+                print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
+            }
+            fflush(stdout)
+        }
+    }
+
+    /// The same protocol for a dedicated-DiT pack ("ditBackend": "dedicated-dit"), which has no LTX DiT or constants.
+    @available(macOS 27.0, *)
+    private func serveDedicated(pack: URL, start: Date) async throws {
+        let session = try await ROIRefineDedicatedSession(pack: pack)
+        print(String(format: "ready %.1f", Date().timeIntervalSince(start)))
+        fflush(stdout)
+        while let line = readLine() {
+            guard !line.isEmpty else { continue }
+            let tic = Date()
+            do {
+                let request = try JSONDecoder().decode(ROIRefineSceneRequest.self, from: Data(line.utf8))
+                func halfs(_ path: String) throws -> [Float16] {
+                    try Data(contentsOf: URL(fileURLWithPath: path)).withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
+                }
+                let masks: [Float] = try Data(contentsOf: URL(fileURLWithPath: request.masks))
+                    .withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let output = try await session.refineScene(
+                    restored: try halfs(request.restored), masks: masks, frames: request.frames, fps: request.fps,
+                    aspect: request.aspect ?? 1, outputSide: request.outputSide ?? ROIRefineSession.outputSide,
+                    seed: request.seed ?? 42, steps: request.steps, structureGuide: try request.structureGuide.map(halfs),
+                    preserveRestoration: request.preserveRestoration ?? false)
+                try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
+                let timing = session.lastSceneTiming
+                session.releaseCache()
+                print(String(format:
+                    "ok %.1f prepare=%.1f encode=%.1f denoise=%.1f decode=%.1f compose=%.1f windows=%d refined=%d",
+                    Date().timeIntervalSince(tic), timing.prepare, timing.encode, timing.denoise,
+                    timing.decode, timing.compose, timing.windows, timing.refinedWindows) + " dit=dedicated")
             } catch {
                 print("error \(error.localizedDescription.replacingOccurrences(of: "\n", with: " "))")
             }

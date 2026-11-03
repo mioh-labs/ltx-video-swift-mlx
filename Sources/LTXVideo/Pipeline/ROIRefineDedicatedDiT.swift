@@ -1,0 +1,442 @@
+// ROIRefineDedicatedDiT.swift - mioh: refine ROI scenes with the small dedicated DiT instead of LTX's
+// Copyright 2025
+
+import Foundation
+@preconcurrency import MLX
+import MLXNN
+import MLXRandom
+
+/// The dedicated ROI DiT of lada's scripts/training/roi_dedicated_dit.py: trained from scratch in the LTX-2.3 latent
+/// space for ROI restoration only. The reference latent is laid over the input channel-wise, with no text and no
+/// cross-attention. Parameter names match the training scripts', so their safetensors load as they are.
+final class DedicatedDiTAttention: Module {
+    let heads: Int
+    let headDim: Int
+    @ModuleInfo(key: "to_q") var toQ: Linear
+    @ModuleInfo(key: "to_k") var toK: Linear
+    @ModuleInfo(key: "to_v") var toV: Linear
+    @ModuleInfo(key: "to_gate") var toGate: Linear
+    @ModuleInfo(key: "to_out") var toOut: Linear
+
+    init(dim: Int, heads: Int) {
+        self.heads = heads
+        headDim = dim / heads
+        _toQ.wrappedValue = Linear(dim, dim)
+        _toK.wrappedValue = Linear(dim, dim)
+        _toV.wrappedValue = Linear(dim, dim)
+        _toGate.wrappedValue = Linear(dim, heads)
+        _toOut.wrappedValue = Linear(dim, dim)
+    }
+
+    func callAsFunction(_ x: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        let batch = x.dim(0), tokens = x.dim(1)
+        func splitHeads(_ value: MLXArray) -> MLXArray {
+            value.reshaped([batch, tokens, heads, headDim]).transposed(0, 2, 1, 3)
+        }
+        func rotate(_ value: MLXArray) -> MLXArray {
+            let pair = value.split(parts: 2, axis: -1)
+            return concatenated([pair[0] * cosine - pair[1] * sine, pair[0] * sine + pair[1] * cosine], axis: -1)
+        }
+        let q = rotate(splitHeads(dedicatedRMS(toQ(x))))
+        let k = rotate(splitHeads(dedicatedRMS(toK(x))))
+        let v = splitHeads(toV(x))
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: q, keys: k, values: v, scale: Float(1 / Double(headDim).squareRoot()), mask: nil)
+        let gate = 2 * sigmoid(toGate(x)).transposed(0, 2, 1).expandedDimensions(axis: -1)
+        return toOut((attended * gate).transposed(0, 2, 1, 3).reshaped([batch, tokens, -1]))
+    }
+}
+
+final class DedicatedDiTBlock: Module {
+    @ParameterInfo(key: "table") var table: MLXArray
+    @ModuleInfo(key: "attention") var attention: DedicatedDiTAttention
+    @ModuleInfo(key: "ff_in") var ffIn: Linear
+    @ModuleInfo(key: "ff_out") var ffOut: Linear
+
+    init(dim: Int, heads: Int) {
+        _table.wrappedValue = MLXArray.zeros([DedicatedDiT.adalnValues, dim])
+        _attention.wrappedValue = DedicatedDiTAttention(dim: dim, heads: heads)
+        _ffIn.wrappedValue = Linear(dim, dim * 4)
+        _ffOut.wrappedValue = Linear(dim * 4, dim)
+    }
+
+    /// `modulation` (batch, 6, dim): shift, scale and residual scale for attention, then for the feed-forward.
+    func callAsFunction(_ x: MLXArray, modulation: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        let p = table + modulation
+        func at(_ index: Int) -> MLXArray { p[0..., index ..< index + 1] }
+        var x = x
+        x = x + attention(dedicatedRMS(x) * (1 + at(1)) + at(0), cosine: cosine, sine: sine) * at(2)
+        let hidden = geluApproximate(ffIn(dedicatedRMS(x) * (1 + at(4)) + at(3)))
+        return x + ffOut(hidden) * at(5)
+    }
+}
+
+/// x / sqrt(mean(x^2) + eps) over the last axis, with no learned weight (mlx's fast.rms_norm with weight None).
+func dedicatedRMS(_ x: MLXArray) -> MLXArray {
+    x * rsqrt((x * x).mean(axis: -1, keepDims: true) + 1e-6)
+}
+
+final class DedicatedDiT: Module {
+    static let latentChannels = 128
+    static let adalnValues = 6
+    static let spatialCell = 32.0
+    static let temporalCell = 8.0
+    static let maxSeconds = 20.0
+    static let maxPixels = 2048.0
+
+    let dim: Int
+    let headDim: Int
+    @ModuleInfo(key: "patchify") var patchify: Linear
+    @ModuleInfo(key: "time_in") var timeIn: Linear
+    @ModuleInfo(key: "time_hidden") var timeHidden: Linear
+    @ModuleInfo(key: "time_out") var timeOut: Linear
+    @ModuleInfo(key: "blocks") var blocks: [DedicatedDiTBlock]
+    @ParameterInfo(key: "final_table") var finalTable: MLXArray
+    @ModuleInfo(key: "time_final") var timeFinal: Linear
+    @ModuleInfo(key: "head") var head: Linear
+
+    init(layers: Int, heads: Int, headDim: Int) {
+        dim = heads * headDim
+        self.headDim = headDim
+        _patchify.wrappedValue = Linear(Self.latentChannels * 2, dim)
+        _timeIn.wrappedValue = Linear(256, dim)
+        _timeHidden.wrappedValue = Linear(dim, dim)
+        _timeOut.wrappedValue = Linear(dim, Self.adalnValues * dim)
+        _blocks.wrappedValue = (0 ..< layers).map { _ in DedicatedDiTBlock(dim: heads * headDim, heads: heads) }
+        _finalTable.wrappedValue = MLXArray.zeros([2, heads * headDim])
+        _timeFinal.wrappedValue = Linear(heads * headDim, 2 * heads * headDim)
+        _head.wrappedValue = Linear(heads * headDim, Self.latentChannels)
+    }
+
+    /// noisy, reference: (batch, tokens, 128); sigma: (batch,). Returns the velocity, (batch, tokens, 128).
+    func callAsFunction(
+        _ noisy: MLXArray, reference: MLXArray, sigma: MLXArray, cosine: MLXArray, sine: MLXArray
+    ) -> MLXArray {
+        let half = MLXArray(0 ..< 128).asType(.float32)
+        let phase = sigma.expandedDimensions(axis: -1) * 1000 * exp(-log(10000.0) * half / 128)
+        var time = silu(timeIn(concatenated([cos(phase), sin(phase)], axis: -1)))
+        time = silu(timeHidden(time))
+        let modulation = timeOut(time).reshaped([-1, Self.adalnValues, dim])
+        var x = patchify(concatenated([noisy, reference], axis: -1))
+        for block in blocks { x = block(x, modulation: modulation, cosine: cosine, sine: sine) }
+        let final = finalTable + timeFinal(time).reshaped([-1, 2, dim])
+        return head(dedicatedRMS(x) * (1 + final[0..., 1 ..< 2]) + final[0..., 0 ..< 1])
+    }
+
+    /// Split RoPE over time, height and width as the training scripts compute it: cos and sin, (1, tokens, headDim / 2).
+    static func rope(latentFrames: Int, height: Int, width: Int, headDim: Int, fps: Double) -> (MLXArray, MLXArray) {
+        let pairs = headDim / 2
+        let counts = [pairs / 3, pairs / 3, pairs - 2 * (pairs / 3)]
+        var angles: [Float] = []
+        angles.reserveCapacity(latentFrames * height * width * pairs)
+        func frequencies(_ count: Int) -> [Double] {
+            (0 ..< count).map { k in
+                pow(10000, count == 1 ? 0 : Double(k) / Double(count - 1)) * Double.pi / 2
+            }
+        }
+        let bands = counts.map(frequencies)
+        for t in 0 ..< latentFrames {
+            for y in 0 ..< height {
+                for x in 0 ..< width {
+                    let positions = [
+                        Double(t) * temporalCell / fps / maxSeconds * 2 - 1,
+                        Double(y) * spatialCell / maxPixels * 2 - 1,
+                        Double(x) * spatialCell / maxPixels * 2 - 1,
+                    ]
+                    for (position, band) in zip(positions, bands) {
+                        for frequency in band { angles.append(Float(position * frequency)) }
+                    }
+                }
+            }
+        }
+        let angle = MLXArray(angles, [1, latentFrames * height * width, pairs])
+        return (cos(angle), sin(angle))
+    }
+}
+
+/// Restores ROI scenes with a dedicated-DiT pack: mioh's server protocol, mioh's MLX VAE, and the small DiT.
+/// Windows of 33 frames as trained. By default they overlap by `windowOverlap` frames, each is decoded, and the
+/// overlaps are cross-faded; the last one ends at the scene's end, and a scene shorter than a window repeats its last
+/// frame. With "join": "latent" (or LTX_DEDICATED_JOIN=latent) windows start every 32 frames and meet on a latent
+/// frame instead: each later window drops its first latent (its single first frame, which the previous window's last
+/// latent already holds), and the scene is decoded once. With "join": "blend" (LTX_DEDICATED_JOIN=blend) windows start
+/// every 24 frames instead, so neighbours share one latent frame (8 frames), which is their average; the scene is
+/// again decoded once.
+@available(macOS 27.0, *)
+public final class ROIRefineDedicatedSession: @unchecked Sendable {
+    static let windowFrames = 33
+    static let windowOverlap = 8
+    static let canvas = 512
+    /// The trainer's guide region: the window's mosaic union grown 32 px at the canvas.
+    static let guideGrow = 32
+    static let defaultSigmas: [Float] = [1, 0.867, 0.632, 0.1, 0]
+
+    private let pipeline: LTXPipeline
+    private let model: DedicatedDiT
+    private let bridge: Bool
+    private let lowPassGuide: Bool
+    private let fixedSteps: Int?
+    private let latentJoin: Bool
+    private let latentBlend: Bool
+    private let vaeType: DType?
+    public private(set) var lastSceneTiming = ROIRefineSceneTiming()
+
+    public static func isDedicated(pack: URL) -> Bool {
+        let manifest = (try? Data(contentsOf: pack.appendingPathComponent("roi-refine-pack.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return manifest?["ditBackend"] as? String == "dedicated-dit"
+    }
+
+    public init(pack: URL) async throws {
+        let manifest = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: pack.appendingPathComponent("roi-refine-pack.json"))) as? [String: Any] ?? [:]
+        guard let settings = manifest["dedicatedDiT"] as? [String: Any], let weights = settings["weights"] as? String,
+              let layers = settings["layers"] as? Int, let heads = settings["heads"] as? Int,
+              let headDim = settings["headDim"] as? Int else {
+            throw LTXError.invalidConfiguration("dedicated-DiT pack needs dedicatedDiT weights, layers, heads and headDim")
+        }
+        bridge = settings["bridge"] as? Bool ?? false
+        lowPassGuide = (settings["guide"] as? String ?? "shape") == "shape"
+        fixedSteps = settings["steps"] as? Int
+        let environment = ProcessInfo.processInfo.environment
+        let join = environment["LTX_DEDICATED_JOIN"] ?? settings["join"] as? String
+        latentJoin = join == "latent"
+        latentBlend = join == "blend"
+        Memory.cacheLimit = max(0, min(2048, environment["LTX_ROI_MLX_CACHE_MIB"].flatMap(Int.init) ?? 1024)) * 1_048_576
+        vaeType = environment["LTX_ROI_VAE_DTYPE"] == "fp32" ? nil : .bfloat16
+        var memory = MemoryOptimizationConfig.light
+        memory.vaeTemporalTileSize = 8
+        memory.vaeTemporalTileOverlap = 1
+        pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
+        try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
+        model = DedicatedDiT(layers: layers, heads: heads, headDim: headDim)
+        let arrays = try loadArrays(url: pack.appendingPathComponent(weights)).mapValues { $0.asType(.float32) }
+        try model.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+        eval(model.parameters())
+        FileHandle.standardError.write(Data(
+            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded")\n".utf8))
+    }
+
+    public func releaseCache() {
+        Memory.clearCache()
+    }
+
+    /// The 4-step schedule of mioh's packs cut evenly into `steps` intervals.
+    static func sigmas(steps: Int) -> [Float] {
+        (0 ... steps).map { k in
+            let position = Double(k) / Double(steps) * Double(defaultSigmas.count - 1)
+            let low = min(Int(position), defaultSigmas.count - 2), t = Float(position - Double(low))
+            return defaultSigmas[low] * (1 - t) + defaultSigmas[low + 1] * t
+        }
+    }
+
+    /// Latent-joined windows start every 32 frames; the padded scene is 1 + 32n frames, the last frame repeated.
+    static func joinedStarts(frames: Int) -> [Int] {
+        let stride = windowFrames - 1
+        let count = max(1, (frames - 1 + stride - 1) / stride)
+        return (0 ..< count).map { $0 * stride }
+    }
+
+    static func windowStarts(frames: Int) -> [Int] {
+        guard frames > windowFrames else { return [0] }
+        let hop = windowFrames - windowOverlap
+        return Array(stride(from: 0, to: frames - windowFrames, by: hop)) + [frames - windowFrames]
+    }
+
+    /// A window's per-frame weight: rising and falling over the overlap, except at the scene's own ends.
+    static func crossfade(start: Int, frames: Int) -> [Float] {
+        (0 ..< windowFrames).map { t in
+            var weight: Float = 1
+            if start > 0, t < windowOverlap { weight = Float(t + 1) / Float(windowOverlap + 1) }
+            if start + windowFrames < frames, t >= windowFrames - windowOverlap {
+                weight = min(weight, Float(windowFrames - t) / Float(windowOverlap + 1))
+            }
+            return weight
+        }
+    }
+
+    /// The union of the window's mosaic (masks at half the canvas) grown `guideGrow` canvas pixels, at the canvas.
+    static func guideRegion(masks: [Float], side: Int, indices: [Int]) -> MLXArray {
+        let plane = side * side, grow = guideGrow / 2
+        var union = [Int32](repeating: 0, count: plane)
+        for frame in Set(indices) {
+            for p in 0 ..< plane where masks[frame * plane + p] > 0.5 { union[p] = 1 }
+        }
+        var rows = [Int32](repeating: 0, count: plane), region = [Float](repeating: 0, count: plane)
+        for y in 0 ..< side {
+            var sum: Int32 = 0
+            for x in 0 ..< min(side, grow) { sum += union[y * side + x] }
+            for x in 0 ..< side {
+                if x + grow < side { sum += union[y * side + x + grow] }
+                if x - grow - 1 >= 0 { sum -= union[y * side + x - grow - 1] }
+                rows[y * side + x] = sum
+            }
+        }
+        for x in 0 ..< side {
+            var sum: Int32 = 0
+            for y in 0 ..< min(side, grow) { sum += rows[y * side + x] }
+            for y in 0 ..< side {
+                if y + grow < side { sum += rows[(y + grow) * side + x] }
+                if y - grow - 1 >= 0 { sum -= rows[(y - grow - 1) * side + x] }
+                region[y * side + x] = sum > 0 ? 1 : 0
+            }
+        }
+        let half = MLXArray(region, [side, side, 1])
+        return MLX.repeated(MLX.repeated(half, count: 2, axis: 0), count: 2, axis: 1)
+    }
+
+    /// A scene laid on the canvas, as every window of it reads it.
+    private struct ScenePlan {
+        let frames: Int
+        let maskCanvas: [Float]
+        let half: Int
+        let guide: MLXArray
+        let mosaic: MLXArray
+        let sigmas: [Float]
+        let cosine: MLXArray
+        let sine: MLXArray
+        let seed: UInt64
+    }
+
+    /// One window from `start`: the restored latent, (1, 128, latent frames, grid, grid).
+    private func restoreWindow(start: Int, plan: ScenePlan, timing: inout ROIRefineSceneTiming) async throws -> MLXArray {
+        Memory.clearCache()
+        let indices = (0 ..< Self.windowFrames).map { min(start + $0, plan.frames - 1) }
+        let order = MLXArray(indices.map(Int32.init))
+        let region = Self.guideRegion(masks: plan.maskCanvas, side: plan.half, indices: indices)
+        let reference = MLX.where(region .> 0.5, plan.guide[order], plan.mosaic[order])
+        let encodeStart = Date()
+        let clip = reference.transposed(3, 0, 1, 2).expandedDimensions(axis: 0)
+        let latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
+            .asType(.float32)
+        MLX.eval(latent)
+        timing.encode += Date().timeIntervalSince(encodeStart)
+        let denoiseStart = Date()
+        // (1, 128, F, H, W) -> (1, tokens, 128)
+        let tokens = latent.transposed(0, 2, 3, 4, 1).reshaped([1, -1, DedicatedDiT.latentChannels])
+        var current = bridge ? tokens : MLXRandom.normal(tokens.shape, key: MLXRandom.key(plan.seed &+ UInt64(start)))
+        for (sigma, following) in zip(plan.sigmas, plan.sigmas.dropFirst()) {
+            let velocity = model(current, reference: tokens, sigma: MLXArray([sigma]), cosine: plan.cosine, sine: plan.sine)
+            current = current + (following - sigma) * velocity
+            MLX.eval(current)
+        }
+        timing.denoise += Date().timeIntervalSince(denoiseStart)
+        timing.refinedWindows += 1
+        return current.reshaped([1, latent.dim(2), latent.dim(3), latent.dim(4), DedicatedDiT.latentChannels])
+            .transposed(0, 4, 1, 2, 3)
+    }
+
+    /// The same contract as `ROIRefineSession.refineScene` for a structure-guide pack: `restored` is the original
+    /// mosaic crop, `structureGuide` the 256 px BasicVSR++ crop, `masks` frames x 256 x 256. Returns frames x 3 x
+    /// outputSide x outputSide planar RGB in 0...1.
+    public func refineScene(
+        restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, outputSide: Int = 512,
+        seed: UInt64 = 42, steps: Int? = nil, structureGuide: [Float16]?, preserveRestoration: Bool = false
+    ) async throws -> [Float16] {
+        let totalStart = Date()
+        guard !preserveRestoration else {
+            throw LTXError.invalidConfiguration("the dedicated DiT only redraws; choose 従来の描き直し")
+        }
+        guard let structureGuide, frames > 0,
+              let side = ROIRefineSession.squareSide(restored.count, frames: frames, channels: 3),
+              let guideSide = ROIRefineSession.squareSide(structureGuide.count, frames: frames, channels: 3),
+              let maskSide = ROIRefineSession.squareSide(masks.count, frames: frames, channels: 1) else {
+            throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) square frames with a guide")
+        }
+        let count = fixedSteps ?? steps ?? 4
+        let sigmas = Self.sigmas(steps: max(1, count))
+        let shape = AspectCanvas(aspect: aspect)
+        let canvas = Self.canvas, half = canvas / 2
+        // (frames, 3, n, n) -> (frames, canvas, canvas, 3) in -1...1, as the server lays crops on its canvas
+        let mosaic = shape.toCanvas(MLXArray(restored, [frames, 3, side, side]).asType(.float32),
+                                    canvasHeight: canvas, canvasWidth: canvas, edges: true).transposed(0, 2, 3, 1) * 2 - 1
+        var guideCanvas = shape.toCanvas(MLXArray(structureGuide, [frames, 3, guideSide, guideSide]).asType(.float32),
+                                         canvasHeight: canvas, canvasWidth: canvas, edges: true)
+        if lowPassGuide { guideCanvas = ROIStructureGuide.apply(guideCanvas) }
+        let guide = guideCanvas.transposed(0, 2, 3, 1) * 2 - 1
+        let maskCanvas = shape.toCanvas(MLXArray(masks, [frames, maskSide, maskSide]),
+                                        canvasHeight: half, canvasWidth: half, edges: false).asArray(Float.self)
+        let latentFrames = (Self.windowFrames - 1) / 8 + 1, grid = canvas / 32
+        let (cosine, sine) = DedicatedDiT.rope(latentFrames: latentFrames, height: grid, width: grid,
+                                               headDim: model.headDim, fps: fps)
+        MLX.eval(mosaic, guide, cosine, sine)
+        var timing = ROIRefineSceneTiming()
+        timing.prepare = Date().timeIntervalSince(totalStart)
+        let scenePlan = ScenePlan(frames: frames, maskCanvas: maskCanvas, half: half, guide: guide, mosaic: mosaic,
+                                  sigmas: sigmas, cosine: cosine, sine: sine, seed: seed)
+        func restoreWindow(_ start: Int) async throws -> MLXArray {
+            try await self.restoreWindow(start: start, plan: scenePlan, timing: &timing)
+        }
+
+        let sceneFrames: MLXArray
+        if latentBlend {
+            // Window w's latent k (k >= 1) holds frames 24w + 8k - 7 ... 24w + 8k: the scene's latent 3w + k.
+            let latentsPerWindow = latentFrames, hop = (latentsPerWindow - 2) * 8
+            let needed = max(latentsPerWindow - 1, (frames - 1 + 7) / 8)
+            let count = max(1, (needed - (latentsPerWindow - 1) + (hop / 8) - 1) / (hop / 8) + 1)
+            let total = 1 + (count - 1) * (hop / 8) + (latentsPerWindow - 1)
+            var sum = MLXArray.zeros([1, DedicatedDiT.latentChannels, total, grid, grid])
+            var weight = [Float](repeating: 0, count: total)
+            timing.windows = count
+            for number in 0 ..< count {
+                let restoredLatent = try await restoreWindow(number * hop)
+                let first = number == 0 ? 0 : 1, offset = number * hop / 8
+                let range = (offset + first) ..< (offset + latentsPerWindow)
+                sum[0..., 0..., range] = sum[0..., 0..., range] + restoredLatent[0..., 0..., first...]
+                for j in range { weight[j] += 1 }
+                MLX.eval(sum)
+            }
+            let decodeStart = Date()
+            let averaged = sum / MLXArray(weight.map { max($0, 1) }, [1, 1, total, 1, 1])
+            let decoded = await pipeline.decodeFrames(latent: vaeType.map { averaged.asType($0) } ?? averaged)
+                .asType(.float32)
+            sceneFrames = decoded[0 ..< frames]
+            MLX.eval(sceneFrames)
+            timing.decode += Date().timeIntervalSince(decodeStart)
+        } else if latentJoin {
+            let starts = Self.joinedStarts(frames: frames)
+            timing.windows = starts.count
+            var pieces: [MLXArray] = []
+            for (number, start) in starts.enumerated() {
+                let restoredLatent = try await restoreWindow(start)
+                pieces.append(number == 0 ? restoredLatent : restoredLatent[0..., 0..., 1...])
+            }
+            let decodeStart = Date()
+            let joined = concatenated(pieces, axis: 2)
+            let decoded = await pipeline.decodeFrames(latent: vaeType.map { joined.asType($0) } ?? joined)
+                .asType(.float32)
+            sceneFrames = decoded[0 ..< frames]
+            MLX.eval(sceneFrames)
+            timing.decode += Date().timeIntervalSince(decodeStart)
+        } else {
+            var sum = MLXArray.zeros([frames, canvas, canvas, 3])
+            var weight = MLXArray.zeros([frames, 1, 1, 1])
+            let starts = Self.windowStarts(frames: frames)
+            timing.windows = starts.count
+            for start in starts {
+                let restoredLatent = try await restoreWindow(start)
+                let decodeStart = Date()
+                let decoded = await pipeline.decodeFrames(latent: vaeType.map { restoredLatent.asType($0) } ?? restoredLatent)
+                    .asType(.float32)
+                MLX.eval(decoded)
+                timing.decode += Date().timeIntervalSince(decodeStart)
+                let real = min(Self.windowFrames, frames - start)
+                let fade = MLXArray(Array(Self.crossfade(start: start, frames: frames)[0 ..< real]), [real, 1, 1, 1])
+                sum[start ..< start + real] = sum[start ..< start + real] + decoded[0 ..< real] * fade
+                weight[start ..< start + real] = weight[start ..< start + real] + fade
+                MLX.eval(sum, weight)
+            }
+            sceneFrames = sum / MLX.maximum(weight, 1e-6)
+        }
+        let composeStart = Date()
+        let scene = sceneFrames.transposed(0, 3, 1, 2)
+        let result = MLX.clip(shape.fromCanvas(scene, canvasHeight: canvas, canvasWidth: canvas, output: outputSide),
+                              min: 0, max: 1).asType(.float16)
+        MLX.eval(result)
+        let output = result.asArray(Float16.self)
+        timing.compose = Date().timeIntervalSince(composeStart)
+        timing.total = Date().timeIntervalSince(totalStart)
+        lastSceneTiming = timing
+        return output
+    }
+}
