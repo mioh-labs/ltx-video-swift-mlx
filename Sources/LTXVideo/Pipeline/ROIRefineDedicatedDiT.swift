@@ -76,6 +76,8 @@ func dedicatedRMS(_ x: MLXArray) -> MLXArray {
     x * rsqrt((x * x).mean(axis: -1, keepDims: true) + 1e-6)
 }
 
+/// With `inputWidth: pixelTubelet` it is lada's PixelDedicatedDiT: the reference's pixels in, through `pixelTokens`,
+/// with no VAE encoder, and the restored latent out in one step (`restore(pixels:)`).
 final class DedicatedDiT: Module {
     static let latentChannels = 128
     static let adalnValues = 6
@@ -83,6 +85,7 @@ final class DedicatedDiT: Module {
     static let temporalCell = 8.0
     static let maxSeconds = 20.0
     static let maxPixels = 2048.0
+    static let pixelTubelet = 8 * 32 * 32 * 3
 
     let dim: Int
     let headDim: Int
@@ -95,10 +98,10 @@ final class DedicatedDiT: Module {
     @ModuleInfo(key: "time_final") var timeFinal: Linear
     @ModuleInfo(key: "head") var head: Linear
 
-    init(layers: Int, heads: Int, headDim: Int) {
+    init(layers: Int, heads: Int, headDim: Int, inputWidth: Int = latentChannels * 2) {
         dim = heads * headDim
         self.headDim = headDim
-        _patchify.wrappedValue = Linear(Self.latentChannels * 2, dim)
+        _patchify.wrappedValue = Linear(inputWidth, dim)
         _timeIn.wrappedValue = Linear(256, dim)
         _timeHidden.wrappedValue = Linear(dim, dim)
         _timeOut.wrappedValue = Linear(dim, Self.adalnValues * dim)
@@ -112,15 +115,39 @@ final class DedicatedDiT: Module {
     func callAsFunction(
         _ noisy: MLXArray, reference: MLXArray, sigma: MLXArray, cosine: MLXArray, sine: MLXArray
     ) -> MLXArray {
+        transform(patchify(concatenated([noisy, reference], axis: -1)), sigma: sigma, cosine: cosine, sine: sine)
+    }
+
+    /// The pixel model's one step: tokens from `pixelTokens` to the restored latent, (batch, tokens, 128).
+    func restore(pixels: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        transform(patchify(pixels), sigma: MLXArray.ones([pixels.dim(0)]), cosine: cosine, sine: sine)
+    }
+
+    private func transform(_ x: MLXArray, sigma: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
         let half = MLXArray(0 ..< 128).asType(.float32)
         let phase = sigma.expandedDimensions(axis: -1) * 1000 * exp(-log(10000.0) * half / 128)
         var time = silu(timeIn(concatenated([cos(phase), sin(phase)], axis: -1)))
         time = silu(timeHidden(time))
         let modulation = timeOut(time).reshaped([-1, Self.adalnValues, dim])
-        var x = patchify(concatenated([noisy, reference], axis: -1))
+        var x = x
         for block in blocks { x = block(x, modulation: modulation, cosine: cosine, sine: sine) }
         let final = finalTable + timeFinal(time).reshaped([-1, 2, dim])
         return head(dedicatedRMS(x) * (1 + final[0..., 1 ..< 2]) + final[0..., 0 ..< 1])
+    }
+
+    /// (1 + 8k frames, height, width, 3) in -1...1 to one token per latent cell, (1, tokens, pixelTubelet), in the
+    /// latent's token order, as lada's pixel_tokens: LTX's first latent frame holds one frame, so it fills its cell.
+    static func pixelTokens(_ frames: MLXArray) -> MLXArray {
+        let height = frames.dim(1), width = frames.dim(2), cell = Int(spatialCell), span = Int(temporalCell)
+        let padded = concatenated([MLX.repeated(frames[0 ..< 1], count: span - 1, axis: 0), frames], axis: 0)
+        let latentFrames = padded.dim(0) / span, rows = height / cell, columns = width / cell
+        return padded.reshaped([latentFrames, span, rows, cell, columns, cell, 3]).transposed(0, 2, 4, 1, 3, 5, 6)
+            .reshaped([1, latentFrames * rows * columns, pixelTubelet])
+    }
+
+    /// The one bridge step from a reference latent, as mioh runs it: (batch, tokens, 128) to the restored latent.
+    func restore(reference: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        reference - self(reference, reference: reference, sigma: MLXArray.ones([reference.dim(0)]), cosine: cosine, sine: sine)
     }
 
     /// Split RoPE over time, height and width as the training scripts compute it: cos and sin, (1, tokens, headDim / 2).
@@ -154,6 +181,30 @@ final class DedicatedDiT: Module {
     }
 }
 
+/// lada's PixelEncoder, a stand-in for LTX's VAE encoder in PixelBridgeDiT: each latent cell's tubelet through one
+/// linear layer, then blocks modulated by their own tables alone, and a head to the latent's channels.
+final class DedicatedPixelEncoder: Module {
+    let dim: Int
+    @ModuleInfo(key: "patchify") var patchify: Linear
+    @ModuleInfo(key: "blocks") var blocks: [DedicatedDiTBlock]
+    @ModuleInfo(key: "head") var head: Linear
+
+    init(layers: Int, heads: Int, headDim: Int) {
+        dim = heads * headDim
+        _patchify.wrappedValue = Linear(DedicatedDiT.pixelTubelet, heads * headDim)
+        _blocks.wrappedValue = (0 ..< layers).map { _ in DedicatedDiTBlock(dim: heads * headDim, heads: heads) }
+        _head.wrappedValue = Linear(heads * headDim, DedicatedDiT.latentChannels)
+    }
+
+    /// Tokens from `DedicatedDiT.pixelTokens` to the reference latent LTX's encoder would give, (1, tokens, 128).
+    func callAsFunction(_ pixels: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        let unmodulated = MLXArray.zeros([1, DedicatedDiT.adalnValues, dim])
+        var x = patchify(pixels)
+        for block in blocks { x = block(x, modulation: unmodulated, cosine: cosine, sine: sine) }
+        return head(dedicatedRMS(x))
+    }
+}
+
 /// Restores ROI scenes with a dedicated-DiT pack: mioh's server protocol, mioh's MLX VAE, and the small DiT.
 /// Windows of 33 frames as trained. By default they overlap by `windowOverlap` frames, each is decoded, and the
 /// overlaps are cross-faded; the last one ends at the scene's end, and a scene shorter than a window repeats its last
@@ -161,10 +212,24 @@ final class DedicatedDiT: Module {
 /// frame instead: each later window drops its first latent (its single first frame, which the previous window's last
 /// latent already holds), and the scene is decoded once. With "join": "blend" (LTX_DEDICATED_JOIN=blend) windows start
 /// every 24 frames instead, so neighbours share one latent frame (8 frames), which is their average; the scene is
-/// again decoded once.
+/// again decoded once. "decoder" picks what decodes the latents (LTX_DEDICATED_DECODER overrides it): "ltx", the
+/// pack's VAE; "pruna" or "taeltx2_3_wide", the lighter decoders in ROIRefineDedicatedDecoders.swift, read from
+/// "decoderWeights". Those two decode each window alone, so they take the cross-faded windows only. "input": "pixels"
+/// is for weights of lada's PixelDedicatedDiT, which reads the reference's pixels, so no window is encoded. With
+/// "encoderLayers" they are PixelBridgeDiT's: its small PixelEncoder ("encoder.*") stands in for LTX's encoder and the
+/// latent-input DiT ("dit.*") takes the one bridge step from what it gives. With "encoder": "taeltx2_3" the encoder
+/// is taeltx2_3's convolutional one (TAELTXEncoder), fine-tuned the same way.
 @available(macOS 27.0, *)
 public final class ROIRefineDedicatedSession: @unchecked Sendable {
-    static let windowFrames = 33
+    enum Decoder {
+        case ltx
+        case pruna(PrunaVideoDecoder)
+        case taeWide(TAELTXWideDecoder)
+    }
+
+    static let defaultWindowFrames = 33
+    /// The pack's "window" length, 1 + 8k frames; 33 unless it says otherwise.
+    private let windowFrames: Int
     static let windowOverlap = 8
     static let canvas = 512
     /// The trainer's guide region: the window's mosaic union grown 32 px at the canvas.
@@ -173,12 +238,21 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
 
     private let pipeline: LTXPipeline
     private let model: DedicatedDiT
+    /// PixelBridgeDiT's encoder, for "input": "pixels" with "encoderLayers".
+    private let pixelEncoder: DedicatedPixelEncoder?
+    /// The same with "encoder": "taeltx2_3".
+    private let taeEncoder: TAELTXEncoder?
     private let bridge: Bool
+    /// "input": "pixels": the DiT reads the reference's pixels, so the VAE only decodes.
+    private let pixelInput: Bool
     private let lowPassGuide: Bool
     private let fixedSteps: Int?
     private let latentJoin: Bool
     private let latentBlend: Bool
     private let vaeType: DType?
+    private let decoder: Decoder
+    /// LTX_DEDICATED_DUMP: a directory to save each cross-faded window's latent and decoded frames in.
+    private let dumpDirectory: URL?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
 
     public static func isDedicated(pack: URL) -> Bool {
@@ -196,6 +270,11 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             throw LTXError.invalidConfiguration("dedicated-DiT pack needs dedicatedDiT weights, layers, heads and headDim")
         }
         bridge = settings["bridge"] as? Bool ?? false
+        windowFrames = (manifest["window"] as? [Int])?.first ?? Self.defaultWindowFrames
+        guard windowFrames % 8 == 1 else {
+            throw LTXError.invalidConfiguration("dedicated-DiT window \(windowFrames) is not 1 + 8k frames")
+        }
+        pixelInput = settings["input"] as? String == "pixels"
         lowPassGuide = (settings["guide"] as? String ?? "shape") == "shape"
         fixedSteps = settings["steps"] as? Int
         let environment = ProcessInfo.processInfo.environment
@@ -209,12 +288,63 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         memory.vaeTemporalTileOverlap = 1
         pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
-        model = DedicatedDiT(layers: layers, heads: heads, headDim: headDim)
+        let encoderLayers = settings["encoderLayers"] as? Int ?? 0
+        let tae = settings["encoder"] as? String == "taeltx2_3"
+        guard (encoderLayers == 0 && !tae) || pixelInput else {
+            throw LTXError.invalidConfiguration("dedicatedDiT encoderLayers and encoder need \"input\": \"pixels\"")
+        }
+        let bridged = encoderLayers > 0 || tae
+        model = DedicatedDiT(layers: layers, heads: heads, headDim: headDim,
+                             inputWidth: pixelInput && !bridged ? DedicatedDiT.pixelTubelet : DedicatedDiT.latentChannels * 2)
         let arrays = try loadArrays(url: pack.appendingPathComponent(weights)).mapValues { $0.asType(.float32) }
-        try model.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+        func part(_ prefix: String) -> [String: MLXArray] {
+            Dictionary(uniqueKeysWithValues: arrays.compactMap { key, value in
+                key.hasPrefix(prefix) ? (String(key.dropFirst(prefix.count)), value) : nil
+            })
+        }
+        pixelEncoder = encoderLayers > 0 ? DedicatedPixelEncoder(layers: encoderLayers, heads: heads, headDim: headDim) : nil
+        taeEncoder = tae ? TAELTXEncoder() : nil
+        if let encoder: Module = pixelEncoder ?? taeEncoder {
+            try encoder.update(parameters: ModuleParameters.unflattened(part("encoder.")), verify: .all)
+            try model.update(parameters: ModuleParameters.unflattened(part("dit.")), verify: .all)
+            eval(encoder.parameters())
+        } else {
+            try model.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+        }
         eval(model.parameters())
+        let decoderName = environment["LTX_DEDICATED_DECODER"] ?? settings["decoder"] as? String ?? "ltx"
+        let decoderType = vaeType ?? .float32
+        func loaded<M: Module>(_ module: M) throws -> M {
+            guard let file = settings["decoderWeights"] as? String else {
+                throw LTXError.invalidConfiguration("decoder \(decoderName) needs dedicatedDiT decoderWeights")
+            }
+            let arrays = try loadArrays(url: pack.appendingPathComponent(file)).mapValues { $0.asType(decoderType) }
+            try module.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+            eval(module.parameters())
+            return module
+        }
+        switch decoderName {
+        case "ltx": decoder = .ltx
+        case "pruna": decoder = .pruna(try loaded(PrunaVideoDecoder()))
+        case "taeltx2_3_wide": decoder = .taeWide(try loaded(TAELTXWideDecoder()))
+        default: throw LTXError.invalidConfiguration("unknown dedicated-DiT decoder \(decoderName)")
+        }
+        if decoderName != "ltx", latentJoin || latentBlend {
+            throw LTXError.invalidConfiguration("decoder \(decoderName) takes cross-faded windows only, not join \(join ?? "")")
+        }
+        dumpDirectory = environment["LTX_DEDICATED_DUMP"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         FileHandle.standardError.write(Data(
-            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded")\n".utf8))
+            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(pixelInput ? taeEncoder != nil ? "reading pixels through taeltx2_3's encoder, one step" : pixelEncoder.map { "reading pixels through a \($0.blocks.count)-layer encoder, one step" } ?? "reading pixels, one step" : bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded"), decoder \(decoderName)\n".utf8))
+    }
+
+    /// Latents (1, 128, latent frames, h, w) to frames (frames, height, width, 3) in 0...1, by the pack's decoder.
+    private func decodeFrames(_ latent: MLXArray) async -> MLXArray {
+        let input = vaeType.map { latent.asType($0) } ?? latent
+        switch decoder {
+        case .ltx: return await pipeline.decodeFrames(latent: input)
+        case .pruna(let pruna): return pruna.frames(latent: input)
+        case .taeWide(let tae): return tae.frames(latent: input)
+        }
     }
 
     public func releaseCache() {
@@ -231,20 +361,20 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
     }
 
     /// Latent-joined windows start every 32 frames; the padded scene is 1 + 32n frames, the last frame repeated.
-    static func joinedStarts(frames: Int) -> [Int] {
+    static func joinedStarts(frames: Int, window windowFrames: Int = defaultWindowFrames) -> [Int] {
         let stride = windowFrames - 1
         let count = max(1, (frames - 1 + stride - 1) / stride)
         return (0 ..< count).map { $0 * stride }
     }
 
-    static func windowStarts(frames: Int) -> [Int] {
+    static func windowStarts(frames: Int, window windowFrames: Int = defaultWindowFrames) -> [Int] {
         guard frames > windowFrames else { return [0] }
         let hop = windowFrames - windowOverlap
         return Array(stride(from: 0, to: frames - windowFrames, by: hop)) + [frames - windowFrames]
     }
 
     /// A window's per-frame weight: rising and falling over the overlap, except at the scene's own ends.
-    static func crossfade(start: Int, frames: Int) -> [Float] {
+    static func crossfade(start: Int, frames: Int, window windowFrames: Int = defaultWindowFrames) -> [Float] {
         (0 ..< windowFrames).map { t in
             var weight: Float = 1
             if start > 0, t < windowOverlap { weight = Float(t + 1) / Float(windowOverlap + 1) }
@@ -301,10 +431,32 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
     /// One window from `start`: the restored latent, (1, 128, latent frames, grid, grid).
     private func restoreWindow(start: Int, plan: ScenePlan, timing: inout ROIRefineSceneTiming) async throws -> MLXArray {
         Memory.clearCache()
-        let indices = (0 ..< Self.windowFrames).map { min(start + $0, plan.frames - 1) }
+        let indices = (0 ..< windowFrames).map { min(start + $0, plan.frames - 1) }
         let order = MLXArray(indices.map(Int32.init))
         let region = Self.guideRegion(masks: plan.maskCanvas, side: plan.half, indices: indices)
         let reference = MLX.where(region .> 0.5, plan.guide[order], plan.mosaic[order])
+        if let dumpDirectory {
+            try FileManager.default.createDirectory(at: dumpDirectory, withIntermediateDirectories: true)
+            try MLX.save(arrays: ["reference": reference.asType(.float32)],
+                         url: dumpDirectory.appendingPathComponent("reference-\(start).safetensors"))
+        }
+        if pixelInput {
+            let denoiseStart = Date()
+            let latentFrames = (windowFrames - 1) / 8 + 1, grid = Self.canvas / 32
+            let restored: MLXArray
+            if let taeEncoder {
+                restored = model.restore(reference: taeEncoder(reference), cosine: plan.cosine, sine: plan.sine)
+            } else {
+                let pixels = DedicatedDiT.pixelTokens(reference)
+                restored = pixelEncoder.map {
+                    model.restore(reference: $0(pixels, cosine: plan.cosine, sine: plan.sine), cosine: plan.cosine, sine: plan.sine)
+                } ?? model.restore(pixels: pixels, cosine: plan.cosine, sine: plan.sine)
+            }
+            MLX.eval(restored)
+            timing.denoise += Date().timeIntervalSince(denoiseStart)
+            timing.refinedWindows += 1
+            return restored.reshaped([1, latentFrames, grid, grid, DedicatedDiT.latentChannels]).transposed(0, 4, 1, 2, 3)
+        }
         let encodeStart = Date()
         let clip = reference.transposed(3, 0, 1, 2).expandedDimensions(axis: 0)
         let latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
@@ -356,7 +508,7 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         let guide = guideCanvas.transposed(0, 2, 3, 1) * 2 - 1
         let maskCanvas = shape.toCanvas(MLXArray(masks, [frames, maskSide, maskSide]),
                                         canvasHeight: half, canvasWidth: half, edges: false).asArray(Float.self)
-        let latentFrames = (Self.windowFrames - 1) / 8 + 1, grid = canvas / 32
+        let latentFrames = (windowFrames - 1) / 8 + 1, grid = canvas / 32
         let (cosine, sine) = DedicatedDiT.rope(latentFrames: latentFrames, height: grid, width: grid,
                                                headDim: model.headDim, fps: fps)
         MLX.eval(mosaic, guide, cosine, sine)
@@ -388,13 +540,12 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             }
             let decodeStart = Date()
             let averaged = sum / MLXArray(weight.map { max($0, 1) }, [1, 1, total, 1, 1])
-            let decoded = await pipeline.decodeFrames(latent: vaeType.map { averaged.asType($0) } ?? averaged)
-                .asType(.float32)
+            let decoded = await decodeFrames(averaged).asType(.float32)
             sceneFrames = decoded[0 ..< frames]
             MLX.eval(sceneFrames)
             timing.decode += Date().timeIntervalSince(decodeStart)
         } else if latentJoin {
-            let starts = Self.joinedStarts(frames: frames)
+            let starts = Self.joinedStarts(frames: frames, window: windowFrames)
             timing.windows = starts.count
             var pieces: [MLXArray] = []
             for (number, start) in starts.enumerated() {
@@ -403,25 +554,28 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             }
             let decodeStart = Date()
             let joined = concatenated(pieces, axis: 2)
-            let decoded = await pipeline.decodeFrames(latent: vaeType.map { joined.asType($0) } ?? joined)
-                .asType(.float32)
+            let decoded = await decodeFrames(joined).asType(.float32)
             sceneFrames = decoded[0 ..< frames]
             MLX.eval(sceneFrames)
             timing.decode += Date().timeIntervalSince(decodeStart)
         } else {
             var sum = MLXArray.zeros([frames, canvas, canvas, 3])
             var weight = MLXArray.zeros([frames, 1, 1, 1])
-            let starts = Self.windowStarts(frames: frames)
+            let starts = Self.windowStarts(frames: frames, window: windowFrames)
             timing.windows = starts.count
             for start in starts {
                 let restoredLatent = try await restoreWindow(start)
                 let decodeStart = Date()
-                let decoded = await pipeline.decodeFrames(latent: vaeType.map { restoredLatent.asType($0) } ?? restoredLatent)
-                    .asType(.float32)
+                let decoded = await decodeFrames(restoredLatent).asType(.float32)
                 MLX.eval(decoded)
                 timing.decode += Date().timeIntervalSince(decodeStart)
-                let real = min(Self.windowFrames, frames - start)
-                let fade = MLXArray(Array(Self.crossfade(start: start, frames: frames)[0 ..< real]), [real, 1, 1, 1])
+                if let dumpDirectory {
+                    try FileManager.default.createDirectory(at: dumpDirectory, withIntermediateDirectories: true)
+                    try MLX.save(arrays: ["latent": restoredLatent.asType(.float32), "frames": decoded],
+                                 url: dumpDirectory.appendingPathComponent("window-\(start).safetensors"))
+                }
+                let real = min(windowFrames, frames - start)
+                let fade = MLXArray(Array(Self.crossfade(start: start, frames: frames, window: windowFrames)[0 ..< real]), [real, 1, 1, 1])
                 sum[start ..< start + real] = sum[start ..< start + real] + decoded[0 ..< real] * fade
                 weight[start ..< start + real] = weight[start ..< start + real] + fade
                 MLX.eval(sum, weight)
