@@ -145,6 +145,13 @@ final class DedicatedDiT: Module {
             .reshaped([1, latentFrames * rows * columns, pixelTubelet])
     }
 
+    /// The direct chain's one bridge step: the reference latent twice and the mask's cell (batch, tokens, 1) are the
+    /// input, and the DiT must have been built with `inputWidth: latentChannels * 2 + 1`.
+    func restore(reference: MLXArray, mask: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
+        let input = patchify(concatenated([reference, reference, mask], axis: -1))
+        return reference - transform(input, sigma: MLXArray.ones([reference.dim(0)]), cosine: cosine, sine: sine)
+    }
+
     /// The one bridge step from a reference latent, as mioh runs it: (batch, tokens, 128) to the restored latent.
     func restore(reference: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
         reference - self(reference, reference: reference, sigma: MLXArray.ones([reference.dim(0)]), cosine: cosine, sine: sine)
@@ -245,6 +252,8 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
     private let bridge: Bool
     /// "input": "pixels": the DiT reads the reference's pixels, so the VAE only decodes.
     private let pixelInput: Bool
+    /// "input": "direct": the mosaic's own pixels and the mask, with no restoration of any kind (see `directMask`).
+    private let directInput: Bool
     private let lowPassGuide: Bool
     private let fixedSteps: Int?
     private let latentJoin: Bool
@@ -275,6 +284,7 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             throw LTXError.invalidConfiguration("dedicated-DiT window \(windowFrames) is not 1 + 8k frames")
         }
         pixelInput = settings["input"] as? String == "pixels"
+        directInput = settings["input"] as? String == "direct"
         lowPassGuide = (settings["guide"] as? String ?? "shape") == "shape"
         fixedSteps = settings["steps"] as? Int
         let environment = ProcessInfo.processInfo.environment
@@ -290,12 +300,16 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         let encoderLayers = settings["encoderLayers"] as? Int ?? 0
         let tae = settings["encoder"] as? String == "taeltx2_3"
-        guard (encoderLayers == 0 && !tae) || pixelInput else {
+        guard (encoderLayers == 0 && !tae) || pixelInput || directInput else {
             throw LTXError.invalidConfiguration("dedicatedDiT encoderLayers and encoder need \"input\": \"pixels\"")
+        }
+        guard !directInput || tae else {
+            throw LTXError.invalidConfiguration("\"input\": \"direct\" needs \"encoder\": \"taeltx2_3\"")
         }
         let bridged = encoderLayers > 0 || tae
         model = DedicatedDiT(layers: layers, heads: heads, headDim: headDim,
-                             inputWidth: pixelInput && !bridged ? DedicatedDiT.pixelTubelet : DedicatedDiT.latentChannels * 2)
+                             inputWidth: directInput ? DedicatedDiT.latentChannels * 2 + 1
+                                 : pixelInput && !bridged ? DedicatedDiT.pixelTubelet : DedicatedDiT.latentChannels * 2)
         let arrays = try loadArrays(url: pack.appendingPathComponent(weights)).mapValues { $0.asType(.float32) }
         func part(_ prefix: String) -> [String: MLXArray] {
             Dictionary(uniqueKeysWithValues: arrays.compactMap { key, value in
@@ -303,7 +317,7 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             })
         }
         pixelEncoder = encoderLayers > 0 ? DedicatedPixelEncoder(layers: encoderLayers, heads: heads, headDim: headDim) : nil
-        taeEncoder = tae ? TAELTXEncoder() : nil
+        taeEncoder = tae ? TAELTXEncoder(prefixPad: directInput) : nil
         if let encoder: Module = pixelEncoder ?? taeEncoder {
             try encoder.update(parameters: ModuleParameters.unflattened(part("encoder.")), verify: .all)
             try model.update(parameters: ModuleParameters.unflattened(part("dit.")), verify: .all)
@@ -334,7 +348,7 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         }
         dumpDirectory = environment["LTX_DEDICATED_DUMP"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         FileHandle.standardError.write(Data(
-            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(pixelInput ? taeEncoder != nil ? "reading pixels through taeltx2_3's encoder, one step" : pixelEncoder.map { "reading pixels through a \($0.blocks.count)-layer encoder, one step" } ?? "reading pixels, one step" : bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded"), decoder \(decoderName)\n".utf8))
+            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(directInput ? "direct from the mosaic and its mask through taeltx2_3's encoder, one step" : pixelInput ? taeEncoder != nil ? "reading pixels through taeltx2_3's encoder, one step" : pixelEncoder.map { "reading pixels through a \($0.blocks.count)-layer encoder, one step" } ?? "reading pixels, one step" : bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded"), decoder \(decoderName)\n".utf8))
     }
 
     /// Latents (1, 128, latent frames, h, w) to frames (frames, height, width, 3) in 0...1, by the pack's decoder.
@@ -415,12 +429,31 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         return MLX.repeated(MLX.repeated(half, count: 2, axis: 0), count: 2, axis: 1)
     }
 
+    /// The direct chain's mask tokens, (1, tokens, 1) in the latent's (frame, row, column) order. Latent frame 0 holds the
+    /// window's first frame alone and each later one the next 8, as LTX's VAE groups them; a cell is set when any pixel of
+    /// it is masked. The masks are at half the canvas, where a 32 px cell is 16 px, and the mask is cut at 0.5 first.
+    static func directMask(masks: [Float], side: Int, indices: [Int]) -> MLXArray {
+        let cell = Int(DedicatedDiT.spatialCell) / 2, grid = side / cell, plane = side * side
+        let latentFrames = (indices.count - 1) / 8 + 1
+        var cells = [Float](repeating: 0, count: latentFrames * grid * grid)
+        masks.withUnsafeBufferPointer { values in
+            for (t, frame) in indices.enumerated() {
+                let base = ((t + 7) / 8) * grid * grid
+                for y in 0 ..< side {
+                    let row = frame * plane + y * side, cellRow = base + (y / cell) * grid
+                    for x in 0 ..< side where values[row + x] > 0.5 { cells[cellRow + x / cell] = 1 }
+                }
+            }
+        }
+        return MLXArray(cells, [1, cells.count, 1])
+    }
+
     /// A scene laid on the canvas, as every window of it reads it.
     private struct ScenePlan {
         let frames: Int
         let maskCanvas: [Float]
         let half: Int
-        let guide: MLXArray
+        let guide: MLXArray?
         let mosaic: MLXArray
         let sigmas: [Float]
         let cosine: MLXArray
@@ -433,8 +466,14 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         Memory.clearCache()
         let indices = (0 ..< windowFrames).map { min(start + $0, plan.frames - 1) }
         let order = MLXArray(indices.map(Int32.init))
+        if directInput, let taeEncoder {
+            return try directWindow(start: start, plan: plan, order: order, indices: indices, encoder: taeEncoder, timing: &timing)
+        }
+        guard let guide = plan.guide else {
+            throw LTXError.invalidConfiguration("this pack needs the structure guide")
+        }
         let region = Self.guideRegion(masks: plan.maskCanvas, side: plan.half, indices: indices)
-        let reference = MLX.where(region .> 0.5, plan.guide[order], plan.mosaic[order])
+        let reference = MLX.where(region .> 0.5, guide[order], plan.mosaic[order])
         if let dumpDirectory {
             try FileManager.default.createDirectory(at: dumpDirectory, withIntermediateDirectories: true)
             try MLX.save(arrays: ["reference": reference.asType(.float32)],
@@ -478,6 +517,30 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             .transposed(0, 4, 1, 2, 3)
     }
 
+    /// One window of the direct chain: the mosaic's own frames through the light encoder, and the DiT's one step from
+    /// that latent with the mask. Returns the restored latent, (1, 128, latent frames, grid, grid).
+    private func directWindow(start: Int, plan: ScenePlan, order: MLXArray, indices: [Int], encoder: TAELTXEncoder,
+                              timing: inout ROIRefineSceneTiming) throws -> MLXArray {
+        let latentFrames = (windowFrames - 1) / 8 + 1, grid = Self.canvas / 32
+        let encodeStart = Date()
+        let frames = plan.mosaic[order]
+        let reference = encoder(frames)
+        let mask = Self.directMask(masks: plan.maskCanvas, side: plan.half, indices: indices)
+        MLX.eval(reference, mask)
+        timing.encode += Date().timeIntervalSince(encodeStart)
+        if let dumpDirectory {
+            try FileManager.default.createDirectory(at: dumpDirectory, withIntermediateDirectories: true)
+            try MLX.save(arrays: ["reference": frames.asType(.float32), "mask": mask, "encoded": reference],
+                         url: dumpDirectory.appendingPathComponent("reference-\(start).safetensors"))
+        }
+        let denoiseStart = Date()
+        let restored = model.restore(reference: reference, mask: mask, cosine: plan.cosine, sine: plan.sine)
+        MLX.eval(restored)
+        timing.denoise += Date().timeIntervalSince(denoiseStart)
+        timing.refinedWindows += 1
+        return restored.reshaped([1, latentFrames, grid, grid, DedicatedDiT.latentChannels]).transposed(0, 4, 1, 2, 3)
+    }
+
     /// The same contract as `ROIRefineSession.refineScene` for a structure-guide pack: `restored` is the original
     /// mosaic crop, `structureGuide` the 256 px BasicVSR++ crop, `masks` frames x 256 x 256. Returns frames x 3 x
     /// outputSide x outputSide planar RGB in 0...1.
@@ -489,11 +552,17 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         guard !preserveRestoration else {
             throw LTXError.invalidConfiguration("the dedicated DiT only redraws; choose 従来の描き直し")
         }
-        guard let structureGuide, frames > 0,
-              let side = ROIRefineSession.squareSide(restored.count, frames: frames, channels: 3),
-              let guideSide = ROIRefineSession.squareSide(structureGuide.count, frames: frames, channels: 3),
+        guard frames > 0, let side = ROIRefineSession.squareSide(restored.count, frames: frames, channels: 3),
               let maskSide = ROIRefineSession.squareSide(masks.count, frames: frames, channels: 1) else {
-            throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) square frames with a guide")
+            throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) square frames")
+        }
+        var guideSide = 0
+        if !directInput {
+            guard let structureGuide,
+                  let found = ROIRefineSession.squareSide(structureGuide.count, frames: frames, channels: 3) else {
+                throw LTXError.invalidConfiguration("scene input sizes do not match \(frames) square frames with a guide")
+            }
+            guideSide = found
         }
         let count = fixedSteps ?? steps ?? 4
         let sigmas = Self.sigmas(steps: max(1, count))
@@ -502,16 +571,21 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         // (frames, 3, n, n) -> (frames, canvas, canvas, 3) in -1...1, as the server lays crops on its canvas
         let mosaic = shape.toCanvas(MLXArray(restored, [frames, 3, side, side]).asType(.float32),
                                     canvasHeight: canvas, canvasWidth: canvas, edges: true).transposed(0, 2, 3, 1) * 2 - 1
-        var guideCanvas = shape.toCanvas(MLXArray(structureGuide, [frames, 3, guideSide, guideSide]).asType(.float32),
-                                         canvasHeight: canvas, canvasWidth: canvas, edges: true)
-        if lowPassGuide { guideCanvas = ROIStructureGuide.apply(guideCanvas) }
-        let guide = guideCanvas.transposed(0, 2, 3, 1) * 2 - 1
+        // a direct pack takes no restoration, so the structure guide a request may carry is not read
+        var guide: MLXArray?
+        if !directInput, let structureGuide {
+            var guideCanvas = shape.toCanvas(MLXArray(structureGuide, [frames, 3, guideSide, guideSide]).asType(.float32),
+                                             canvasHeight: canvas, canvasWidth: canvas, edges: true)
+            if lowPassGuide { guideCanvas = ROIStructureGuide.apply(guideCanvas) }
+            guide = guideCanvas.transposed(0, 2, 3, 1) * 2 - 1
+        }
         let maskCanvas = shape.toCanvas(MLXArray(masks, [frames, maskSide, maskSide]),
                                         canvasHeight: half, canvasWidth: half, edges: false).asArray(Float.self)
         let latentFrames = (windowFrames - 1) / 8 + 1, grid = canvas / 32
         let (cosine, sine) = DedicatedDiT.rope(latentFrames: latentFrames, height: grid, width: grid,
                                                headDim: model.headDim, fps: fps)
-        MLX.eval(mosaic, guide, cosine, sine)
+        MLX.eval(mosaic, cosine, sine)
+        if let guide { MLX.eval(guide) }
         var timing = ROIRefineSceneTiming()
         timing.prepare = Date().timeIntervalSince(totalStart)
         let scenePlan = ScenePlan(frames: frames, maskCanvas: maskCanvas, half: half, guide: guide, mosaic: mosaic,

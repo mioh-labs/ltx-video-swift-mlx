@@ -206,12 +206,16 @@ final class TAEEncoderStage: Module {
 
 /// The encoder of taeltx2_3 (madebyollin/taehv, MIT), fine-tuned in lada's PixelBridgeDiT to give the reference latent
 /// LTX's encoder would: 4 x 4 pixel unshuffle, three stages that each halve time and space, to LTX's latent layout.
+/// `prefixPad` fills LTX's single-frame first latent with seven copies of the first frame, as the direct restoration
+/// chain was trained; otherwise a clip is padded at its end to whole groups of 8, as taehv does.
 final class TAELTXEncoder: Module {
+    let prefixPad: Bool
     @ModuleInfo(key: "conv_in") var convIn: Conv2d
     @ModuleInfo(key: "stages") var stages: [TAEEncoderStage]
     @ModuleInfo(key: "conv_out") var convOut: Conv2d
 
-    override init() {
+    init(prefixPad: Bool = false) {
+        self.prefixPad = prefixPad
         _convIn.wrappedValue = Conv2d(inputChannels: 48, outputChannels: 64, kernelSize: 3, padding: 1)
         _stages.wrappedValue = (0 ..< 3).map { _ in TAEEncoderStage() }
         _convOut.wrappedValue = Conv2d(inputChannels: 64, outputChannels: 128, kernelSize: 3, padding: 1)
@@ -221,8 +225,12 @@ final class TAELTXEncoder: Module {
     /// Returns (1, tokens, 128) in the latent's token order.
     func callAsFunction(_ frames: MLXArray) -> MLXArray {
         var x = (frames + 1) / 2
-        let pad = (8 - x.dim(0) % 8) % 8
-        if pad > 0 { x = concatenated([x, MLX.repeated(x[(x.dim(0) - 1)...], count: pad, axis: 0)], axis: 0) }
+        if prefixPad {
+            x = concatenated([MLX.repeated(x[0 ..< 1], count: 7, axis: 0), x], axis: 0)
+        } else {
+            let pad = (8 - x.dim(0) % 8) % 8
+            if pad > 0 { x = concatenated([x, MLX.repeated(x[(x.dim(0) - 1)...], count: pad, axis: 0)], axis: 0) }
+        }
         let (t, h, w) = (x.dim(0), x.dim(1) / 4, x.dim(2) / 4)
         // channel c * 16 + i * 4 + j holds pixel (4y + i, 4x + j), as torch's pixel_unshuffle
         x = x.reshaped([t, h, 4, w, 4, 3]).transposed(0, 1, 3, 5, 2, 4).reshaped([t, h, w, 48])
