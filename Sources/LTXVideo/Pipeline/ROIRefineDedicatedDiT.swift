@@ -303,8 +303,10 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         guard (encoderLayers == 0 && !tae) || pixelInput || directInput else {
             throw LTXError.invalidConfiguration("dedicatedDiT encoderLayers and encoder need \"input\": \"pixels\"")
         }
-        guard !directInput || tae else {
-            throw LTXError.invalidConfiguration("\"input\": \"direct\" needs \"encoder\": \"taeltx2_3\"")
+        // a direct pack encodes with taeltx2_3's encoder, or with the pack's own LTX VAE ("encoder": "ltx")
+        let ltxEncoder = directInput && settings["encoder"] as? String == "ltx"
+        guard !directInput || tae || ltxEncoder else {
+            throw LTXError.invalidConfiguration("\"input\": \"direct\" needs \"encoder\": \"taeltx2_3\" or \"ltx\"")
         }
         let bridged = encoderLayers > 0 || tae
         model = DedicatedDiT(layers: layers, heads: heads, headDim: headDim,
@@ -322,6 +324,8 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             try encoder.update(parameters: ModuleParameters.unflattened(part("encoder.")), verify: .all)
             try model.update(parameters: ModuleParameters.unflattened(part("dit.")), verify: .all)
             eval(encoder.parameters())
+        } else if ltxEncoder {
+            try model.update(parameters: ModuleParameters.unflattened(part("dit.")), verify: .all)
         } else {
             try model.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
         }
@@ -348,7 +352,7 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         }
         dumpDirectory = environment["LTX_DEDICATED_DUMP"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         FileHandle.standardError.write(Data(
-            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(directInput ? "direct from the mosaic and its mask through taeltx2_3's encoder, one step" : pixelInput ? taeEncoder != nil ? "reading pixels through taeltx2_3's encoder, one step" : pixelEncoder.map { "reading pixels through a \($0.blocks.count)-layer encoder, one step" } ?? "reading pixels, one step" : bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded"), decoder \(decoderName)\n".utf8))
+            "roi-refine: dedicated DiT \(layers) layers x \(heads * headDim), \(directInput ? "direct from the mosaic and its mask through \(ltxEncoder ? "the LTX VAE" : "taeltx2_3")'s encoder, one step" : pixelInput ? taeEncoder != nil ? "reading pixels through taeltx2_3's encoder, one step" : pixelEncoder.map { "reading pixels through a \($0.blocks.count)-layer encoder, one step" } ?? "reading pixels, one step" : bridge ? "from the reference" : "from noise"), guide \(lowPassGuide ? "low-passed" : "as restored"), \(fixedSteps.map { "\($0) step(s)" } ?? "steps as requested"), windows \(latentJoin ? "joined in latent space, one decode" : latentBlend ? "sharing one latent frame, averaged, one decode" : "cross-faded"), decoder \(decoderName)\n".utf8))
     }
 
     /// Latents (1, 128, latent frames, h, w) to frames (frames, height, width, 3) in 0...1, by the pack's decoder.
@@ -466,8 +470,8 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         Memory.clearCache()
         let indices = (0 ..< windowFrames).map { min(start + $0, plan.frames - 1) }
         let order = MLXArray(indices.map(Int32.init))
-        if directInput, let taeEncoder {
-            return try directWindow(start: start, plan: plan, order: order, indices: indices, encoder: taeEncoder, timing: &timing)
+        if directInput {
+            return try await directWindow(start: start, plan: plan, order: order, indices: indices, encoder: taeEncoder, timing: &timing)
         }
         guard let guide = plan.guide else {
             throw LTXError.invalidConfiguration("this pack needs the structure guide")
@@ -519,12 +523,20 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
 
     /// One window of the direct chain: the mosaic's own frames through the light encoder, and the DiT's one step from
     /// that latent with the mask. Returns the restored latent, (1, 128, latent frames, grid, grid).
-    private func directWindow(start: Int, plan: ScenePlan, order: MLXArray, indices: [Int], encoder: TAELTXEncoder,
-                              timing: inout ROIRefineSceneTiming) throws -> MLXArray {
+    private func directWindow(start: Int, plan: ScenePlan, order: MLXArray, indices: [Int], encoder: TAELTXEncoder?,
+                              timing: inout ROIRefineSceneTiming) async throws -> MLXArray {
         let latentFrames = (windowFrames - 1) / 8 + 1, grid = Self.canvas / 32
         let encodeStart = Date()
         let frames = plan.mosaic[order]
-        let reference = encoder(frames)
+        let reference: MLXArray
+        if let encoder {
+            reference = encoder(frames)
+        } else {
+            // the pack's own LTX VAE: the latent the chain's encoder was distilled to match
+            let clip = frames.transposed(3, 0, 1, 2).expandedDimensions(axis: 0)
+            let latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip).asType(.float32)
+            reference = latent.transposed(0, 2, 3, 4, 1).reshaped([1, -1, DedicatedDiT.latentChannels])
+        }
         let mask = Self.directMask(masks: plan.maskCanvas, side: plan.half, indices: indices)
         MLX.eval(reference, mask)
         timing.encode += Date().timeIntervalSince(encodeStart)
