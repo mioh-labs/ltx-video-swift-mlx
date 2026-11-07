@@ -26,8 +26,8 @@ final class PrunaNarrowingResBlock: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = conv1(silu(vaePixelNorm(x)), causal: false)
-        h = conv2(silu(vaePixelNorm(h)), causal: false)
+        var h = conv1(ROIAlignedVAEDecode.silu(vaePixelNorm(x)), causal: false)
+        h = conv2(ROIAlignedVAEDecode.silu(vaePixelNorm(h)), causal: false)
         return h + shortcut(norm3(x.transposed(0, 2, 3, 4, 1))).transposed(0, 4, 1, 2, 3)
     }
 }
@@ -69,8 +69,45 @@ final class PrunaVideoDecoder: Module {
         _convOut.wrappedValue = CausalConv3dFull(inChannels: 64, outChannels: 48, kernelSize: 3, spatialPaddingMode: .zeros)
     }
 
+    private var tensorOpsCache: AnyObject?
+    private var packedGPU: ROIPackedVAEConvolution?
+
     /// `latent`: (1, 128, latent frames, h, w), normalised.
     func frames(latent: MLXArray) -> MLXArray {
+        let environment = ProcessInfo.processInfo.environment
+        if environment["LTX_PRUNA_PACKED_GPU"] == "1",
+           environment["LTX_DEDICATED_PRUNA_ALIGNED"] != "1",
+           environment["LTX_PRUNA_TENSOROPS_LIBRARY"] == nil,
+           latent.dtype == .bfloat16 {
+            let op: ROIPackedVAEConvolution
+            if let cached = packedGPU { op = cached }
+            else {
+                op = ROIPackedVAEConvolution(backend: "packed", profile: false, causal: false)
+                packedGPU = op
+            }
+            return ROIPackedVAEConvolution.$current.withValue(op) { framesUsingOptions(latent: latent) }
+        }
+        return framesUsingOptions(latent: latent)
+    }
+
+    private func framesUsingOptions(latent: MLXArray) -> MLXArray {
+        let enabled = ProcessInfo.processInfo.environment["LTX_DEDICATED_PRUNA_ALIGNED"] == "1"
+            && latent.dtype == .bfloat16
+        if #available(macOS 27.0, *),
+           let path = ProcessInfo.processInfo.environment["LTX_PRUNA_TENSOROPS_LIBRARY"] {
+            let op: PrunaTensorOpsConvolution
+            if let cached = tensorOpsCache as? PrunaTensorOpsConvolution { op = cached }
+            else { op = try! PrunaTensorOpsConvolution(path: path); tensorOpsCache = op }
+            return PrunaTensorOpsConvolution.$current.withValue(op) {
+                ROIAlignedVAEDecode.$active.withValue(enabled) { framesImpl(latent: latent) }
+            }
+        }
+        return ROIAlignedVAEDecode.$active.withValue(enabled) {
+            framesImpl(latent: latent)
+        }
+    }
+
+    private func framesImpl(latent: MLXArray) -> MLXArray {
         let mean = meanOfMeans.asType(.float32).reshaped([1, -1, 1, 1, 1])
         let std = stdOfMeans.asType(.float32).reshaped([1, -1, 1, 1, 1])
         var x = (latent.asType(.float32) * std + mean).asType(latent.dtype)
@@ -79,7 +116,7 @@ final class PrunaVideoDecoder: Module {
         x = upBlocks5(upBlocks4(upBlocks3(x)))
         eval(x)  // bound the graph before the full-resolution blocks, as VideoDecoder does
         x = upBlocks10(upBlocks9(upBlocks8(upBlocks7(upBlocks6(x)))))
-        x = convOut(silu(vaePixelNorm(x)), causal: false)
+        x = convOut(ROIAlignedVAEDecode.silu(vaePixelNorm(x)), causal: false)
         let video = MLX.clip((unpatchify(x, patchSizeHW: 4, patchSizeT: 1) + 1) / 2, min: 0, max: 1)
         return video[0].transposed(1, 2, 3, 0)
     }

@@ -104,10 +104,60 @@ struct ROIDenoiseWindow: @unchecked Sendable {
 /// int8 weights). Each group maps the hidden states x (T x 4096) to the next group's x; the other inputs are the
 /// same for every group within a denoising step.
 @available(macOS 27.0, *)
+private final class ROIRefineOutputBuffers {
+    private struct Slot {
+        let descriptor: NDArrayDescriptor
+        var value: NDArray
+    }
+    private var slots: [Slot?] = [nil, nil, nil, nil]
+    private var next = [0, 0]
+
+    // Invocation-scoped: conditional and perturbed branches never write to
+    // each other's slots. NDArray's mutable view preserves copy-on-write when
+    // a caller still holds a prior output (including the shared STG prefix).
+    func run(_ function: InferenceFunction, inputs: [String: NDArray], perturbed: Bool) async throws -> NDArray {
+        guard let input = inputs["x"],
+              case .ndArray(let raw) = function.descriptor.outputDescriptor(of: "x_out") else {
+            throw LTXError.invalidConfiguration("Core AI DiT output descriptor missing")
+        }
+        let descriptor = raw.hasDynamicShape ? raw.resolvingDynamicDimensions(input.shape) : raw
+        let branch = perturbed ? 1 : 0
+        let index = branch * 2 + next[branch]
+        next[branch] = 1 - next[branch]
+        var output = slots[index].flatMap { $0.descriptor == descriptor ? $0.value : nil }
+            ?? NDArray(descriptor: descriptor)
+        slots[index] = nil
+        do {
+            var views = InferenceFunction.MutableViews()
+            views.insert(&output, for: "x_out")
+            _ = try await function.run(inputs: inputs, outputViews: views)
+        }
+        slots[index] = Slot(descriptor: descriptor, value: output)
+        return output
+    }
+}
+
+@available(macOS 27.0, *)
 final class CoreAIDiTGroups: @unchecked Sendable {
+    private let nativeMXFP8: ROIRefineMXFP8?
+    private func runNativeMX(x: MLXArray, modulation: MLXArray, rowSelect: MLXArray,
+                             promptModulation: MLXArray, rope: (cosine: NDArray, sine: NDArray)?,
+                             negative: Bool = false, paired: Bool = false, skip: Bool = false) throws -> (MLXArray, MLXArray?)? {
+        guard let nativeMXFP8 else { return nil }
+        guard let context = negative ? negativeContext : constant["context"],
+              let cosine = rope?.cosine ?? constant["rope_cosine"],
+              let sine = rope?.sine ?? constant["rope_sine"] else {
+            throw LTXError.invalidConfiguration("MXFP8 constants not set")
+        }
+        return try nativeMXFP8.run(x: x, modulation: modulation, rowSelect: rowSelect,
+            promptModulation: promptModulation, context: Self.mlx(context, shape: context.shape),
+            cosine: Self.mlx(cosine, shape: cosine.shape), sine: Self.mlx(sine, shape: sine.shape),
+            stgBlocks: Self.stgBlocks, paired: paired, skip: skip)
+    }
     private static let profileGroups = ProcessInfo.processInfo.environment["LTX_ROI_PROFILE_GROUPS"] == "1"
     private struct Group {
-        let function: InferenceFunction
+        let function: InferenceFunction?
+        let asset: URL
         let saltName: String
         let saltWidth: Int
         /// Exported with --context-kv: takes context_key / context_value for its blocks instead of the context
@@ -129,6 +179,44 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     private var layerGroups: [[Int]] = []
 
     private var groups: [Group]
+    private let specialization: SpecializationOptions
+    private let streamBatchSize: Int
+    private let retainedGroupCount: Int
+    private final class RetainedFunctions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [Int: InferenceFunction] = [:]
+        private var cachingAllowed = true
+        private var pressureSource: DispatchSourceMemoryPressure?
+        func value(_ index: Int) -> InferenceFunction? {
+            lock.withLock { cachingAllowed ? values[index] : nil }
+        }
+        func insert(_ function: InferenceFunction, at index: Int) {
+            lock.withLock { if cachingAllowed { values[index] = function } }
+        }
+        func clear() { lock.withLock { values.removeAll() } }
+        func observePressure() {
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
+                                                                queue: .global(qos: .utility))
+            pressureSource = source
+            source.setEventHandler { [weak self] in
+                guard let self, let flags = self.pressureSource?.data else { return }
+                let allowed = !flags.contains(.warning) && !flags.contains(.critical)
+                self.lock.withLock {
+                    self.cachingAllowed = allowed
+                    if !allowed { self.values.removeAll() }
+                }
+                FileHandle.standardError.write(Data("roi-dit-cache memory-pressure caching=\(allowed ? 1 : 0)\n".utf8))
+            }
+            source.resume()
+        }
+        deinit { pressureSource?.cancel() }
+    }
+    private let retainedFunctions = RetainedFunctions()
+    private var retainedShape: [[Int]]?
+    private var retainedConstantsShape: [[Int]]?
+    private struct LoadedChunk: @unchecked Sendable {
+        let functions: [Int: InferenceFunction]
+    }
     /// Inputs that never change within a run (prompt context, RoPE), converted once.
     private var constant: [String: NDArray] = [:]
     /// The negative prompt's context for CFG (constants' context_negative), when the constants hold one.
@@ -145,6 +233,15 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     var hasNegativeContext: Bool { negativeContext != nil }
 
     func setConstants(context: MLXArray, cosine: MLXArray, sine: MLXArray, negativeContext: MLXArray? = nil) {
+        // A persistent function may internally cache a shape-specific GPU
+        // executable. Release it when shapes change rather than accumulating
+        // workspaces for every ROI size. Called between serial window runs.
+        let signature = [context.shape, cosine.shape, sine.shape]
+        if retainedConstantsShape != signature {
+            retainedFunctions.clear()
+            retainedShape = nil
+            retainedConstantsShape = signature
+        }
         constant = [
             "context": NDArray(scalars: context.asArray(Float.self), shape: context.shape),
             "rope_cosine": NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
@@ -155,7 +252,22 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         }
     }
 
-    init(directory: URL) async throws {
+    private func matchRetainedShape(_ x: MLXArray, shared: [String: NDArray]) {
+        guard retainedGroupCount > 0 else { return }
+        // Selective token packing may override RoPE without changing the
+        // constants file. Guard the actual input signature, not only canvas.
+        let signature = [x.shape] + shared.keys.sorted().compactMap { shared[$0]?.shape }
+        if retainedShape != signature {
+            retainedFunctions.clear()
+            retainedShape = signature
+            if Self.profileGroups {
+                FileHandle.standardError.write(Data("roi-dit-cache reset=shape\n".utf8))
+            }
+        }
+    }
+
+    init(directory: URL, mxfp8Directory: URL? = nil) async throws {
+        nativeMXFP8 = try mxfp8Directory.map { try ROIRefineMXFP8(directory: $0) }
         let assets = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "aimodel" && $0.lastPathComponent.hasPrefix("group") }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -178,6 +290,17 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let compute: ComputeUnitKind = requestedCompute == "ane" || requestedCompute == "neuralengine"
             ? .neuralEngine : .gpu
         let specialization = SpecializationOptions(preferredComputeUnitKind: compute)
+        self.specialization = specialization
+        let environment = ProcessInfo.processInfo.environment
+        let streamGroups = mxfp8Directory != nil || (environment["LTX_ROI_STREAM_DIT_GROUPS"].map { $0 == "1" }
+            ?? (environment["LTX_ROI_MEMORY_FIRST"] == "1"))
+        let retained = streamGroups
+            ? min(2, max(0, Int(environment["LTX_ROI_RETAIN_GROUPS"] ?? "0") ?? 0)) : 0
+        self.retainedGroupCount = retained
+        // With two pinned functions, one current + one prefetched function
+        // preserves the old four-function bound. Cache hits are shared refs.
+        self.streamBatchSize = streamGroups
+            ? (retained > 0 ? 1 : min(3, max(1, Int(environment["LTX_ROI_DIT_STREAM_BATCH"] ?? "2") ?? 2))) : 0
         var groups: [Group] = []
         for asset in assets {
             let report = try JSONSerialization.jsonObject(
@@ -185,14 +308,18 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             guard let saltName = report["saltInput"] as? String, let saltWidth = report["saltWidth"] as? Int else {
                 throw LTXError.invalidConfiguration("\(asset.lastPathComponent).json lacks saltInput / saltWidth")
             }
-            let model = try await AIModel.specialize(
-                contentsOf: asset, options: specialization,
-                cache: .default, cachePolicy: .default)
-            guard let function = try model.loadFunction(named: "main") else {
-                throw LTXError.invalidConfiguration("\(asset.lastPathComponent) has no main function")
+            var function: InferenceFunction?
+            if !streamGroups {
+                let model = try await AIModel.specialize(
+                    contentsOf: asset, options: specialization,
+                    cache: .default, cachePolicy: .default)
+                guard let loaded = try model.loadFunction(named: "main") else {
+                    throw LTXError.invalidConfiguration("\(asset.lastPathComponent) has no main function")
+                }
+                function = loaded
             }
             let skip = report["selfAttentionSkipInput"] as? Bool ?? false
-            groups.append(Group(function: function, saltName: saltName, saltWidth: saltWidth,
+            groups.append(Group(function: function, asset: asset, saltName: saltName, saltWidth: saltWidth,
                                 contextKV: report["contextKV"] as? Bool ?? false,
                                 selfAttentionSkip: skip,
                                 selfAttentionSkipLayers: skip
@@ -220,6 +347,11 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         }
         self.groups = groups
         self.layerGroups = layerGroups
+        if retainedGroupCount > 0 { retainedFunctions.observePressure() }
+        if streamGroups, nativeMXFP8 == nil {
+            FileHandle.standardError.write(Data(
+                "ROI Refine: streaming DiT groups; batch \(streamBatchSize), retained \(retainedGroupCount), next batch prefetched, at most \(streamBatchSize * 2 + retainedGroupCount) functions (weights/precision unchanged)\n".utf8))
+        }
         LTXDebug.log(
             "[roi-refine-coreai] preferred=\(compute) allowed=\(specialization.allowedComputeUnitKinds)")
     }
@@ -256,6 +388,8 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         shared["prompt_modulation"] = NDArray(scalars: promptModulation.asArray(Float.self),
                                               shape: promptModulation.shape)
         if negative { shared["context"] = negativeContext }
+        matchRetainedShape(x, shared: shared)
+        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, negative: negative, skip: skipSelfAttention) { return result.0 }
         let hidden = try await runGroups(groups.indices, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
                                          shared: shared, step: step, skipSelfAttention: skipSelfAttention)
         shared.removeAll()
@@ -288,26 +422,141 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         shared["prompt_modulation"] = NDArray(scalars: promptModulation.asArray(Float.self),
                                               shape: promptModulation.shape)
         let start = Date()
+        matchRetainedShape(x, shared: shared)
+        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, paired: true) { return (result.0, result.1!) }
         let common = try await runGroups(0 ..< branch, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
                                          shared: shared, step: step, skipSelfAttention: false)
-        let conditional = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
-                                              skipSelfAttention: false)
-        let perturbed = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
-                                            skipSelfAttention: true)
+        let conditional: NDArray, perturbed: NDArray
+        if streamBatchSize > 0, ProcessInfo.processInfo.environment["LTX_ROI_PAIR_STG"] != "0" {
+            (conditional, perturbed) = try await runPairedGroups(branch ..< groups.count,
+                hidden: common, shared: shared, step: step)
+        } else {
+            conditional = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
+                                               skipSelfAttention: false)
+            perturbed = try await runGroups(branch ..< groups.count, hidden: common, shared: shared, step: step,
+                                             skipSelfAttention: true)
+        }
         shared.removeAll()
         LTXDebug.log(String(format: "[roi-refine-coreai] conditional + STG (%d + %d groups) %.2fs",
                             groups.count, groups.count - branch, Date().timeIntervalSince(start)))
         return (try Self.mlx(conditional, shape: x.shape), try Self.mlx(perturbed, shape: x.shape))
     }
 
+    /// Advance both independent branches before releasing each loaded function.
+    /// Each branch retains the original layer order; no results are averaged.
+    private func runPairedGroups(
+        _ range: Range<Int>, hidden start: NDArray, shared: [String: NDArray], step: Int
+    ) async throws -> (NDArray, NDArray) {
+        let outputBuffers = ProcessInfo.processInfo.environment["LTX_ROI_REUSE_OUTPUTS"] == "1"
+            ? ROIRefineOutputBuffers() : nil
+        let chunks = stride(from: range.lowerBound, to: range.upperBound, by: streamBatchSize)
+            .map { $0 ..< min($0 + streamBatchSize, range.upperBound) }
+        guard let first = chunks.first else { return (start, start) }
+        return try await withThrowingTaskGroup(of: LoadedChunk.self) { pending in
+            var loaded = try await loadChunk(first)
+            var conditional = start, perturbed = start
+            for offset in chunks.indices {
+                try Task.checkCancellation()
+                if offset + 1 < chunks.count {
+                    let next = chunks[offset + 1]
+                    pending.addTask { try await self.loadChunk(next) }
+                }
+                for index in chunks[offset] {
+                    conditional = try await runLoadedGroups(index ..< index + 1,
+                        functions: loaded.functions, hidden: conditional, shared: shared,
+                        step: step, skipSelfAttention: false, outputBuffers: outputBuffers)
+                    perturbed = try await runLoadedGroups(index ..< index + 1,
+                        functions: loaded.functions, hidden: perturbed, shared: shared,
+                        step: step, skipSelfAttention: true, outputBuffers: outputBuffers)
+                }
+                loaded = LoadedChunk(functions: [:])
+                if offset + 1 < chunks.count, let next = try await pending.next() { loaded = next }
+            }
+            return (conditional, perturbed)
+        }
+    }
+
     /// Runs `range` of the groups in order from `hidden`, each group's output NDArray fed straight to the next.
     private func runGroups(
         _ range: Range<Int>, hidden start: NDArray, shared: [String: NDArray], step: Int, skipSelfAttention: Bool
     ) async throws -> NDArray {
+        let outputBuffers = ProcessInfo.processInfo.environment["LTX_ROI_REUSE_OUTPUTS"] == "1"
+            ? ROIRefineOutputBuffers() : nil
+        guard streamBatchSize > 0, !range.isEmpty else {
+            return try await runLoadedGroups(range, functions: [:], hidden: start, shared: shared,
+                step: step, skipSelfAttention: skipSelfAttention, outputBuffers: outputBuffers)
+        }
+        let chunks = stride(from: range.lowerBound, to: range.upperBound, by: streamBatchSize)
+            .map { $0 ..< min($0 + streamBatchSize, range.upperBound) }
+        // Structured child tasks cannot outlive cancellation or a failed inference.
+        return try await withThrowingTaskGroup(of: LoadedChunk.self) { pending in
+            var loaded = try await loadChunk(chunks[0])
+            var hidden = start
+            for offset in chunks.indices {
+                try Task.checkCancellation()
+                if offset + 1 < chunks.count {
+                    let next = chunks[offset + 1]
+                    pending.addTask { try await self.loadChunk(next) }
+                }
+                hidden = try await runLoadedGroups(chunks[offset], functions: loaded.functions,
+                    hidden: hidden, shared: shared, step: step, skipSelfAttention: skipSelfAttention,
+                    outputBuffers: outputBuffers)
+                // Drop the current batch before waiting for or adopting its successor.
+                loaded = LoadedChunk(functions: [:])
+                if offset + 1 < chunks.count, let next = try await pending.next() { loaded = next }
+            }
+            return hidden
+        }
+    }
+
+    private func loadChunk(_ range: Range<Int>) async throws -> LoadedChunk {
+        var functions: [Int: InferenceFunction] = [:]
+        for index in range {
+            try Task.checkCancellation()
+            if index < retainedGroupCount, let function = retainedFunctions.value(index) {
+                functions[index] = function
+                if Self.profileGroups {
+                    FileHandle.standardError.write(Data("roi-dit-cache group=\(layerGroups[index][0]) hit=1\n".utf8))
+                }
+                continue
+            }
+            let started = Self.profileGroups ? Date() : nil
+            let model = try await AIModel.specialize(
+                contentsOf: groups[index].asset, options: specialization,
+                cache: .default, cachePolicy: .default)
+            guard let function = try model.loadFunction(named: "main") else {
+                throw LTXError.invalidConfiguration("\(groups[index].asset.lastPathComponent) has no main function")
+            }
+            functions[index] = function
+            if index < retainedGroupCount { retainedFunctions.insert(function, at: index) }
+            if let started {
+                FileHandle.standardError.write(Data(String(format:
+                    "roi-dit-load group=%d seconds=%.6f\n", layerGroups[index][0],
+                    Date().timeIntervalSince(started)).utf8))
+            }
+        }
+        try Task.checkCancellation()
+        return LoadedChunk(functions: functions)
+    }
+
+    private func runLoadedGroups(
+        _ range: Range<Int>, functions: [Int: InferenceFunction], hidden start: NDArray,
+        shared: [String: NDArray], step: Int, skipSelfAttention: Bool,
+        outputBuffers: ROIRefineOutputBuffers? = nil
+    ) async throws -> NDArray {
         let skipOn = NDArray(scalars: [Float(1)], shape: [1]), skipOff = NDArray(scalars: [Float(0)], shape: [1])
         var hidden = start
         for index in range {
+            try Task.checkCancellation()
             let group = groups[index], layers = layerGroups[index]
+            // Streaming holds only the current and next chunks. Core AI's disk
+            // specialization cache remains available on revisits.
+            let function: InferenceFunction
+            if let resident = functions[index] ?? group.function {
+                function = resident
+            } else {
+                throw LTXError.invalidConfiguration("DiT group \(index) was not loaded")
+            }
             var inputs = shared
             if group.contextKV {
                 guard group.keyValues.indices.contains(step) else {
@@ -336,15 +585,21 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                 ROIParityTrace.save(String(format: "%@-group%02d-inputs", ROIParityTrace.groupLabel!, layers[0]), arrays)
             }
             let profileStart = Self.profileGroups ? Date() : nil
-            var result = try await group.function.run(inputs: inputs)
+            let output: NDArray
+            if let outputBuffers {
+                output = try await outputBuffers.run(function, inputs: inputs, perturbed: skipSelfAttention)
+            } else {
+                var result = try await function.run(inputs: inputs)
+                guard let value = result.remove("x_out")?.ndArray else {
+                    throw LTXError.invalidConfiguration("Core AI DiT group returned no x_out")
+                }
+                output = value
+            }
             if let profileStart {
                 let seconds = Date().timeIntervalSince(profileStart)
                 FileHandle.standardError.write(Data(String(format:
                     "roi-dit-profile step=%d group=%d layers=%d stg=%d seconds=%.6f\n",
                     step, layers[0], layers.count, skipSelfAttention ? 1 : 0, seconds).utf8))
-            }
-            guard let output = result.remove("x_out")?.ndArray else {
-                throw LTXError.invalidConfiguration("Core AI DiT group returned no x_out")
             }
             hidden = output
             if groupIO {
@@ -512,6 +767,12 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
     }
 
     /// The constants re-indexed so step i reads exported row rows[i] (sigmas: that schedule without the final 0).
+    /// Limit editing strength while retaining the exact exported timestep rows.
+    func preservingRestoration(maximumSigma: Float) throws -> ROIRefineConstants {
+        let rows = try ROIRefinePreservationPolicy.rows(sigmas: sigmas, maximumSigma: maximumSigma)
+        return remapped(rows: rows, sigmas: rows.map { sigmas[$0] })
+    }
+
     private func remapped(rows: [Int], sigmas wanted: [Float]) -> ROIRefineConstants {
         var remapped = arrays.filter { key, _ in
             !["modulation_", "prompt_modulation_", "embedding_"].contains { key.hasPrefix($0) }
@@ -522,7 +783,7 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
             }
         }
         return ROIRefineConstants(
-            sigmas: wanted + [0], arrays: remapped, metadata: metadata, exportedRows: rows, path: path)
+            sigmas: wanted + [0], arrays: remapped, metadata: metadata, exportedRows: rows.map { exportedRows[$0] }, path: path)
     }
 
     subscript(_ name: String) -> MLXArray {
@@ -533,11 +794,18 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
 
 extension LTXPipeline {
     /// Isolated decoder parity check using the production MLX decode funnel.
-    public func benchmarkROIVideoDecoder(latentsPath: String, outputDirectory: String, repeats: Int) throws {
+    public func benchmarkROIVideoDecoder(latentsPath: String, outputDirectory: String, repeats: Int,
+                                         aneModelPath: String? = nil) async throws {
         let latents = try loadArrays(url: URL(fileURLWithPath: latentsPath))
         let directory = URL(fileURLWithPath: outputDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var report: [String: [Double]] = [:]
+        let aneDecoder: ROIRefineANEDecoder?
+        if let path = aneModelPath {
+            aneDecoder = try await ROIRefineANEDecoder(url: URL(fileURLWithPath: path))
+        } else {
+            aneDecoder = nil
+        }
         for name in latents.keys.sorted() {
             let latent = latents[name]!.asType(.bfloat16)
             MLX.eval(latent)
@@ -545,7 +813,14 @@ extension LTXPipeline {
             var times: [Double] = []
             for index in 0..<(max(1, repeats) + 1) {
                 let start = Date()
-                frames = decodeFrames(latent: latent)
+                if let aneDecoder {
+                    let stream = ROIRefineANEDecodeStream(decoder: aneDecoder, totalLatents: latent.dim(2))
+                    defer { stream.cancel() }
+                    try await stream.submitReady(latent: latent, finalized: latent.dim(2))
+                    frames = try await stream.finish(latent: latent) { tail in await self.decodeROIRemainingTile(tail) }
+                } else {
+                    frames = decodeFrames(latent: latent)
+                }
                 MLX.eval(frames)
                 let elapsed = Date().timeIntervalSince(start)
                 if index > 0 { times.append(elapsed) }
@@ -576,12 +851,16 @@ extension LTXPipeline {
         let weights = try loadArrays(url: URL(fileURLWithPath: path))
         let vae = LTXWeightLoader.splitUnifiedWeightsDict(weights).vae
         let decoder = VideoDecoder()
+        decoder.roiAlignedDecode = ROIAlignedVAEDecode.isEnabled(environment: ProcessInfo.processInfo.environment)
+        if decoder.roiAlignedDecode {
+            FileHandle.standardError.write(Data("roi-refine: aligned bf16 MLX VAE decode enabled (4-frame matrix chunks, native large projections)\n".utf8))
+        }
         try LTXWeightLoader.applyVAEWeights(vae, to: decoder)
         eval(decoder.parameters())
         vaeDecoder = decoder
-        let encoder = VideoEncoder()
-        try LTXWeightLoader.applyVAEEncoderWeights(
-            try LTXWeightLoader.loadVAEEncoderWeightsFromUnified(from: path), to: encoder)
+        let encoderWeights = try LTXWeightLoader.loadVAEEncoderWeightsFromUnified(from: path)
+        let encoder = VideoEncoder(innerWidths: VideoEncoder.innerWidths(fromWeights: encoderWeights))
+        try LTXWeightLoader.applyVAEEncoderWeights(encoderWeights, to: encoder)
         eval(encoder.parameters())
         vaeEncoder = encoder
         Memory.clearCache()

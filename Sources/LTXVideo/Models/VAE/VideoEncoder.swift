@@ -73,25 +73,29 @@ class EncoderResBlock3d: Module {
     @ModuleInfo(key: "conv1") var conv1: CausalConv3dFull
     @ModuleInfo(key: "conv2") var conv2: CausalConv3dFull
 
-    init(channels: Int, spatialPaddingMode: PaddingModeType = .reflect) {
+    /// `hidden`: the width between conv1 and conv2 (a pruned block keeps the skip's `channels`, narrows only this).
+    init(channels: Int, hidden: Int? = nil, spatialPaddingMode: PaddingModeType = .reflect) {
         self.channels = channels
+        let inner = hidden ?? channels
         self._conv1.wrappedValue = CausalConv3dFull(
-            inChannels: channels, outChannels: channels, kernelSize: 3,
+            inChannels: channels, outChannels: inner, kernelSize: 3,
             spatialPaddingMode: spatialPaddingMode
         )
         self._conv2.wrappedValue = CausalConv3dFull(
-            inChannels: channels, outChannels: channels, kernelSize: 3,
+            inChannels: inner, outChannels: channels, kernelSize: 3,
             spatialPaddingMode: spatialPaddingMode
         )
     }
 
     func callAsFunction(_ x: MLXArray, causal: Bool = true) -> MLXArray {
         let residual = x
-        var h = vaePixelNorm(x)
-        h = MLXNN.silu(h)
+        var h = ROIEncoderNormProbe.apply(x)
         h = conv1(h, causal: causal)
-        h = vaePixelNorm(h)
-        h = MLXNN.silu(h)
+        h = ROIEncoderNormProbe.apply(h)
+        if ROIPackedVAEConvolution.fuseResidual, let op = ROIPackedVAEConvolution.current,
+           ["packed","direct","tensorops","winograd"].contains(op.backend), op.causalMode == causal {
+            return op.withResidual(residual) { conv2(h, causal: causal) }
+        }
         h = conv2(h, causal: causal)
         return h + residual
     }
@@ -103,9 +107,9 @@ class EncoderResBlock3d: Module {
 class EncoderResBlockGroup: Module {
     @ModuleInfo(key: "resnets") var resBlocks: [EncoderResBlock3d]
 
-    init(channels: Int, numBlocks: Int, spatialPaddingMode: PaddingModeType = .reflect) {
-        self._resBlocks.wrappedValue = (0..<numBlocks).map { _ in
-            EncoderResBlock3d(channels: channels, spatialPaddingMode: spatialPaddingMode)
+    init(channels: Int, numBlocks: Int, hidden: [Int]? = nil, spatialPaddingMode: PaddingModeType = .reflect) {
+        self._resBlocks.wrappedValue = (0..<numBlocks).map { index in
+            EncoderResBlock3d(channels: channels, hidden: hidden?[index], spatialPaddingMode: spatialPaddingMode)
         }
     }
 
@@ -172,9 +176,9 @@ class EncoderDownBlock: Module {
     @ModuleInfo(key: "resnets") var resnets: EncoderResBlockGroup
     @ModuleInfo(key: "downsamplers") var downsampler: VAESpaceToDepthDownsample3d?
 
-    init(inChannels: Int, outChannels: Int, numResnets: Int, downsampleFactor: (Int, Int, Int)?, spatialPaddingMode: PaddingModeType = .reflect) {
+    init(inChannels: Int, outChannels: Int, numResnets: Int, hidden: [Int]? = nil, downsampleFactor: (Int, Int, Int)?, spatialPaddingMode: PaddingModeType = .reflect) {
         self._resnets.wrappedValue = EncoderResBlockGroup(
-            channels: inChannels, numBlocks: numResnets, spatialPaddingMode: spatialPaddingMode
+            channels: inChannels, numBlocks: numResnets, hidden: hidden, spatialPaddingMode: spatialPaddingMode
         )
         if let factor = downsampleFactor {
             self._downsampler.wrappedValue = VAESpaceToDepthDownsample3d(
@@ -224,9 +228,39 @@ class VideoEncoder: Module {
     @ModuleInfo(key: "mid_block") var midBlock: EncoderResBlockGroup
 
     let causal: Bool
+    private let packedGPU: ROIPackedVAEConvolution?
 
-    public init(causal: Bool = true) {
+    /// The residual groups of the encoder: channels and resnet counts, in order (down blocks 0-3, then the mid block).
+    static let residualGroups: [(channels: Int, count: Int)] = [(128, 4), (256, 6), (512, 4), (1024, 2), (1024, 2)]
+
+    /// The inner width of every residual block (18 of them) read from a checkpoint's `encoder.down_blocks.N.res_blocks.I.conv1`
+    /// weights, or nil when they all keep their full width (the stock encoder) or the keys are not those of a checkpoint.
+    static func innerWidths(fromWeights weights: [String: MLXArray]) -> [Int]? {
+        var widths: [Int] = []
+        for (group, spec) in residualGroups.enumerated() {
+            for index in 0 ..< spec.count {
+                // the keys as LTXWeightLoader maps them, or as a checkpoint names them (flat blocks 0, 2, 4, 6, 8)
+                let mapped = group < 4 ? "down_blocks_\(group).resnets.resnets.\(index).conv1.conv.weight"
+                                       : "mid_block.resnets.\(index).conv1.conv.weight"
+                let raw = "down_blocks.\(group * 2).res_blocks.\(index).conv1.conv.weight"
+                guard let weight = weights[mapped] ?? weights["encoder." + raw] ?? weights[raw] else { return nil }
+                widths.append(weight.dim(0))
+            }
+        }
+        let full = residualGroups.flatMap { Array(repeating: $0.channels, count: $0.count) }
+        return widths == full ? nil : widths
+    }
+
+    public init(causal: Bool = true, innerWidths: [Int]? = nil) {
+        precondition(innerWidths == nil || innerWidths!.count == 18, "an encoder has 18 residual blocks")
+        func widths(_ group: Int) -> [Int]? {
+            guard let innerWidths else { return nil }
+            let start = Self.residualGroups[..<group].reduce(0) { $0 + $1.count }
+            return Array(innerWidths[start ..< start + Self.residualGroups[group].count])
+        }
         self.causal = causal
+        self.packedGPU = ProcessInfo.processInfo.environment["LTX_ENCODER_PACKED_GPU"] == "1"
+            ? ROIPackedVAEConvolution(backend: ["direct","tensorops","winograd"].contains(ProcessInfo.processInfo.environment["LTX_ENCODER_CONV_GPU"] ?? "") ? ProcessInfo.processInfo.environment["LTX_ENCODER_CONV_GPU"]! : "packed", profile: false) : nil
 
         // Both encoder and decoder pad with .zeros — one flat checkpoint key
         // (vae.spatial_padding_mode) shared by both (see PR #76).
@@ -243,30 +277,37 @@ class VideoEncoder: Module {
 
         // down_blocks.0: 4 resnets @ 128ch, downsample stride (1,2,2) -> 256ch
         self._downBlocks0.wrappedValue = EncoderDownBlock(
-            inChannels: 128, outChannels: 256, numResnets: 4,
+            inChannels: 128, outChannels: 256, numResnets: 4, hidden: widths(0),
             downsampleFactor: (1, 2, 2), spatialPaddingMode: padMode
         )
         // down_blocks.1: 6 resnets @ 256ch, downsample stride (2,1,1) -> 512ch
         self._downBlocks1.wrappedValue = EncoderDownBlock(
-            inChannels: 256, outChannels: 512, numResnets: 6,
+            inChannels: 256, outChannels: 512, numResnets: 6, hidden: widths(1),
             downsampleFactor: (2, 1, 1), spatialPaddingMode: padMode
         )
         // down_blocks.2: 4 resnets @ 512ch, downsample stride (2,2,2) -> 1024ch
         self._downBlocks2.wrappedValue = EncoderDownBlock(
-            inChannels: 512, outChannels: 1024, numResnets: 4,
+            inChannels: 512, outChannels: 1024, numResnets: 4, hidden: widths(2),
             downsampleFactor: (2, 2, 2), spatialPaddingMode: padMode
         )
         // down_blocks.3: 2 resnets @ 1024ch, downsample stride (2,2,2) -> 1024ch
         self._downBlocks3.wrappedValue = EncoderDownBlock(
-            inChannels: 1024, outChannels: 1024, numResnets: 2,
+            inChannels: 1024, outChannels: 1024, numResnets: 2, hidden: widths(3),
             downsampleFactor: (2, 2, 2), spatialPaddingMode: padMode
         )
 
         // mid_block: 2 resnets @ 1024ch
-        self._midBlock.wrappedValue = EncoderResBlockGroup(channels: 1024, numBlocks: 2, spatialPaddingMode: padMode)
+        self._midBlock.wrappedValue = EncoderResBlockGroup(channels: 1024, numBlocks: 2, hidden: widths(4), spatialPaddingMode: padMode)
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if ROIPackedVAEConvolution.current == nil, let packedGPU {
+            return ROIPackedVAEConvolution.$current.withValue(packedGPU) { encode(x) }
+        }
+        return encode(x)
+    }
+
+    private func encode(_ x: MLXArray) -> MLXArray {
         LTXDebug.log("VAE Encoder input: \(x.shape)")
 
         // 1. Patchify: (B, 3, T, H, W) -> (B, 48, T, H/4, W/4)
@@ -301,8 +342,7 @@ class VideoEncoder: Module {
         LTXDebug.log("After mid_block: \(h.shape)")
 
         // 5. PerChannelRMSNorm (same as vaePixelNorm) + SiLU
-        h = vaePixelNorm(h)
-        h = MLXNN.silu(h)
+        h = ROIEncoderNormProbe.apply(h)
 
         // 6. conv_out: 2048 -> 129
         h = convOut(h, causal: causal)

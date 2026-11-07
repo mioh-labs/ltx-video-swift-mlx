@@ -139,6 +139,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     private let sceneNoiseTimeline: Bool
     /// VAE compute type (nil: float32).
     private let vaeType: DType?
+    /// Opt-in public Core ML ANE decoder; GPU DiT stays unchanged.
+    private let aneDecoder: ROIRefineANEDecoder?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
     /// Debug: LTX_ROI_DUMP_DIR writes each independent (cross-faded) window's DiT inputs and output and each
     /// scene's stitched canvas as raw RGB bytes, so an external sampler can redraw the same windows.
@@ -167,7 +169,11 @@ public final class ROIRefineSession: @unchecked Sendable {
             throw LTXError.invalidConfiguration(
                 "structure-guide pack must bind constants to promptEmbeddingSHA256")
         }
-        Memory.cacheLimit = 2 << 30
+        let environment = ProcessInfo.processInfo.environment
+        let memoryFirst = environment["LTX_ROI_MEMORY_FIRST"] == "1"
+        let cacheMiB = max(0, min(2048,
+            environment["LTX_ROI_MLX_CACHE_MIB"].flatMap(Int.init) ?? (memoryFirst ? 256 : 2048)))
+        Memory.cacheLimit = cacheMiB * 1_048_576
         var memory = MemoryOptimizationConfig.light
         memory.vaeTemporalTileSize = 8
         memory.vaeTemporalTileOverlap = 1
@@ -176,7 +182,6 @@ public final class ROIRefineSession: @unchecked Sendable {
         // - windows chained in latent space and the scene decoded once (no VAE round trip of the kept frames);
         // - the VAE in bfloat16 (its weights are bf16; a float32 input made every convolution float32).
         // LTX_ROI_LATENT_WINDOW_STITCH=0 and LTX_ROI_VAE_DTYPE=fp32 restore the former behaviour.
-        let environment = ProcessInfo.processInfo.environment
         latentWindowStitching = environment["LTX_ROI_LATENT_WINDOW_STITCH"] != "0"
         sceneNoiseTimeline = environment["LTX_ROI_SCENE_NOISE_TIMELINE"] == "1"
         vaeType = switch environment["LTX_ROI_VAE_DTYPE"] {
@@ -184,12 +189,42 @@ public final class ROIRefineSession: @unchecked Sendable {
         case "fp16": .float16
         default: .bfloat16
         }
+        let anePath = environment["LTX_ROI_ANE_VAE_MODEL"]
+            ?? (manifest["aneVAEDecoder"] as? String).map { pack.appendingPathComponent($0).path }
+        if memoryFirst, let anePath, !anePath.isEmpty {
+            throw LTXError.invalidConfiguration("Memory-first mode does not load a second ANE VAE; disable the experimental ANE pipeline")
+        }
+        if let path = anePath, !path.isEmpty {
+            guard latentWindowStitching, Self.windowHop == 0, Self.conditionFrames > 0,
+                  vaeType == .bfloat16 else {
+                throw LTXError.invalidConfiguration(
+                    "ANE VAE pipeline requires latent chaining, window hop 0 and bf16 VAE input")
+            }
+            aneDecoder = try await ROIRefineANEDecoder(url: URL(fileURLWithPath: path))
+            FileHandle.standardError.write(Data(
+                "roi-refine: ANE VAE pipeline enabled (Core ML CPU+NE, \((aneDecoder!.tileLatents - 1) * 8 + 1)-frame tiles, one tile in flight; 512px latent-chained scenes; MLX for remaining tiles)\n".utf8))
+        } else {
+            aneDecoder = nil
+        }
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         let requestedBlocks = ProcessInfo.processInfo.environment["LTX_ROI_BLOCKS_DIRECTORY"] ?? "blocks"
         guard requestedBlocks == URL(fileURLWithPath: requestedBlocks).lastPathComponent else {
             throw LTXError.invalidConfiguration("LTX_ROI_BLOCKS_DIRECTORY must be one directory name")
         }
-        dit = try await CoreAIDiTGroups(directory: pack.appendingPathComponent(requestedBlocks))
+        let backend = environment["LTX_ROI_DIT_BACKEND"] ?? manifest["ditBackend"] as? String ?? "coreai"
+        guard ["coreai", "mxfp8"].contains(backend) else {
+            throw LTXError.invalidConfiguration("Unknown ROI DiT backend: \(backend)")
+        }
+        let mxDirectory: URL? = backend == "mxfp8" ? pack.appendingPathComponent("mxfp8") : nil
+        if let mxDirectory {
+            let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: mxDirectory.appendingPathComponent("catalog.json"))) as? [String: Any] ?? [:]
+            guard let loraSHA = manifest["loraSHA256"] as? String, loraSHA.count == 64,
+                  catalog["loraSHA256"] as? String == loraSHA,
+                  manifest["mxfp8LoraSHA256"] as? String == loraSHA else {
+                throw LTXError.invalidConfiguration("MXFP8 weights and pack LoRA do not match")
+            }
+        }
+        dit = try await CoreAIDiTGroups(directory: pack.appendingPathComponent(requestedBlocks), mxfp8Directory: mxDirectory)
         let forced = ProcessInfo.processInfo.environment["LTX_ROI_WINDOW_SIDE"].flatMap(Int.init)
         forcedSquareWindow = forced != nil
         // No 256 window: Core AI keeps a specialisation per token count and re-specialises (10-15 s per call)
@@ -275,11 +310,17 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// BasicVSR++ crop low-passed by `ROIStructureGuide`. Without it, `restored` is both.
     /// `restored`, `structureGuide` and `masks` are square crops of the same view; each may have its own side (mioh
     /// sends the structure-guide pack's original crop at the canvas resolution, the guide and masks at 256).
+    private var preserveRestorationActive = false
+
     public func refineScene(
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
         outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42,
-        steps: Int? = nil, structureGuide: [Float16]? = nil
+        steps: Int? = nil, structureGuide: [Float16]? = nil,
+        preserveRestoration: Bool = false, maximumNoiseSigma: Float = 0.5
     ) async throws -> [Float16] {
+        let previousMode = preserveRestorationActive
+        preserveRestorationActive = preserveRestoration
+        defer { preserveRestorationActive = previousMode }
         let totalStart = Date()
         let prepareStart = totalStart
         if dumpDirectory != nil { dumpScene += 1 }
@@ -295,17 +336,22 @@ public final class ROIRefineSession: @unchecked Sendable {
             return guideSide
         }
         let canvas = windowCanvas(cropSide: cropSide, aspect: aspect, maximumSide: maximumWindowSide)
-        let constants = try constants(fps: fps, canvas: canvas).scheduled(steps: steps)
+        let scheduled = try constants(fps: fps, canvas: canvas).scheduled(steps: steps)
+        let constants = try preserveRestoration
+            ? scheduled.preservingRestoration(maximumSigma: maximumNoiseSigma) : scheduled
         // the short window that may finish a scene of long windows (nil when the pack has no 33-frame constants)
         let tailConstants: ROIRefineConstants? = Self.tailWindowEnabled && Self.windowFrames > Self.tailWindowFrames
-            ? try? self.constants(fps: fps, canvas: canvas, frames: Self.tailWindowFrames).scheduled(steps: steps)
+            ? try? {
+                let tail = try self.constants(fps: fps, canvas: canvas, frames: Self.tailWindowFrames).scheduled(steps: steps)
+                return try preserveRestoration ? tail.preservingRestoration(maximumSigma: maximumNoiseSigma) : tail
+            }()
             : nil
         activate(constants)
         // (frames, 3, side, side) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
         // the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)
         let shape = AspectCanvas(aspect: aspect)
-        let video = shape.toCanvas(
+        var video = shape.toCanvas(
             small, canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
         ).transposed(0, 2, 3, 1) * 2 - 1
         let maskHeight = canvas.height / 2, maskWidth = canvas.width / 2
@@ -326,6 +372,17 @@ public final class ROIRefineSession: @unchecked Sendable {
                 MLXArray(region, [frames, maskHeight, maskWidth, 1]), count: 2, axis: 1), count: 2, axis: 2)
             reference = MLX.where(canvasRegion .> 0.5, guide, video)
         }
+        // Build the training-compatible reference above from the original mosaic
+        // and low-passed shape guide. Only the target initialization changes:
+        // use the unfiltered BasicVSR restoration so its detail is not discarded.
+        if preserveRestoration, let guide = structureGuide {
+            video = shape.toCanvas(
+                MLXArray(guide, [frames, 3, guideSide!, guideSide!]).asType(.float32),
+                canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
+            ).transposed(0, 2, 3, 1) * 2 - 1
+        }
+        FileHandle.standardError.write(Data(
+            "ROI Refine: mode=\(preserveRestoration ? "preserve-restoration" : "redraw") guide=\(reference == nil ? "off" : "on") initial_sigma=\(constants.sigmas[0]) effective_steps=\(constants.sigmas.count - 1) requested_steps=\(steps ?? ROIRefineConstants.defaultSteps)\n".utf8))
         MLX.eval(video)
         if let reference { MLX.eval(reference) }
 
@@ -559,6 +616,9 @@ public final class ROIRefineSession: @unchecked Sendable {
         let totalLatents = (paddedFrames - 1) / 8 + 1
         let latentHeight = video.dim(1) / 32, latentWidth = video.dim(2) / 32
         let stitched = MLXArray.zeros([1, 128, totalLatents, latentHeight, latentWidth])
+        let aneStream = (latentHeight == 16 && latentWidth == 16)
+            ? aneDecoder.map { ROIRefineANEDecodeStream(decoder: $0, totalLatents: totalLatents) } : nil
+        defer { aneStream?.cancel() }
         let temporalNoise: MLXArray?
         if sceneNoiseTimeline {
             let plane = latentHeight * latentWidth
@@ -683,11 +743,29 @@ public final class ROIRefineSession: @unchecked Sendable {
             }
             coveredLatents = max(coveredLatents, latentStart + windowLatents)
             MLX.eval(stitched)
+            if let aneStream, number + 1 < plan.count {
+                // Next window preserves its first keptLatents exactly. Only the
+                // remaining overlap is blended/changed. Never read beyond coverage.
+                let nextStart = plan[number + 1].0 / 8
+                let preserved = min(keptLatents, max(0, coveredLatents - nextStart))
+                let finalized = nextStart + preserved
+                try await aneStream.submitReady(latent: stitched, finalized: finalized)
+            }
         }
 
         let decodeStart = Date()
-        let decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
-            .asType(.float32)[0 ..< frames]
+        let decoded: MLXArray
+        if let aneStream {
+            decoded = try await aneStream.finish(latent: stitched) { [pipeline] tail in
+                await pipeline.decodeROIRemainingTile(tail)
+            }.asType(.float32)[0 ..< frames]
+            FileHandle.standardError.write(Data(String(format:
+                "roi-refine: ANE VAE work=%.2fs wait=%.2fs (overlaps GPU DiT; work is not additive)\n",
+                aneStream.workSeconds, aneStream.waitSeconds).utf8))
+        } else {
+            decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
+                .asType(.float32)[0 ..< frames]
+        }
         MLX.eval(decoded)
         timing.decode = Date().timeIntervalSince(decodeStart)
         timing.compose = max(0, Date().timeIntervalSince(operationStart)
@@ -858,7 +936,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     ) -> [Float] {
         let tokens = Self.tokenMask(masks: masks, height: height, width: width, frames: frames,
                                     windowFrames: windowFrames)
-        return compositeReference && tokens.contains(where: { $0 > 0.5 })
+        return compositeReference && !preserveRestorationActive && tokens.contains(where: { $0 > 0.5 })
             ? [Float](repeating: 1, count: tokens.count) : tokens
     }
 

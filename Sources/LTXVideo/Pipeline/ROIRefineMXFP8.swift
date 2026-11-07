@@ -1,0 +1,294 @@
+// Resident MXFP8 base projections with separate, unquantized LoRA.
+// Public Metal 4.1 TensorOps + MLX; no Python worker or expanded base weights.
+import Darwin
+import Foundation
+import Metal
+@preconcurrency import MLX
+import MLXNN
+
+@available(macOS 27.0, *)
+final class ROIRefineMXFP8: @unchecked Sendable {
+    private struct Layer: Decodable { let prefix: String; let path: String }
+    private struct Entry: Decodable { let name: String; let path: String; let n: Int; let k: Int }
+    private struct Catalog: Decodable { let format: String; let loraSHA256: String; let layers: [Layer]; let linears: [Entry] }
+    private struct Projection {
+        let n: Int, k: Int
+        let packed: any MTLBuffer, scales: any MTLBuffer, bias: any MTLBuffer
+    }
+    private let device: any MTLDevice
+    private let queue: any MTLCommandQueue
+    private let tile: Int
+    private let rowTile: Int
+    private let threads: Int
+    private let kernel: any MTLComputePipelineState
+    private let catalog: Catalog
+    private let weights: [[String: MLXArray]]
+    private let projections: [String: Projection]
+    private let profilePath = ProcessInfo.processInfo.environment["LTX_ROI_MXFP8_PROFILE"]
+    private var profile: [String: Double] = [:]
+    private var profileCalls = 0
+    private var profileRuns = 0
+    private func stamp() -> Double { profilePath == nil ? 0 : Date.timeIntervalSinceReferenceDate }
+    private func record(_ name: String, _ start: Double) {
+        guard profilePath != nil else { return }
+        profile[name, default: 0] += Date.timeIntervalSinceReferenceDate - start
+    }
+    private func saveProfile() {
+        guard let profilePath else { return }
+        profileRuns += 1
+        let payload: [String: Any] = ["calls": profileCalls, "runs": profileRuns, "seconds": profile]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted]) {
+            try? data.write(to: URL(fileURLWithPath: profilePath), options: .atomic)
+        }
+    }
+
+    private static func fail(_ text: String) -> LTXError {
+        .invalidConfiguration("MXFP8: " + text)
+    }
+
+    init(directory: URL) throws {
+        guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple10),
+              let queue = device.makeCommandQueue() else {
+            throw Self.fail("requires an M5/A19-class Apple GPU; choose the Core AI pack on this device")
+        }
+        self.device = device
+        self.queue = queue
+        let environment = ProcessInfo.processInfo.environment
+        let libraryURL = environment["LTX_ROI_MXFP8_METALLIB"].map { URL(fileURLWithPath: $0) }
+            ?? directory.appendingPathComponent("kernels-direct.metallib")
+        let library = try device.makeLibrary(URL: libraryURL)
+        let requestedTile = environment["LTX_ROI_MXFP8_TILE"] ?? "auto"
+        guard ["auto", "32", "64", "128x64"].contains(requestedTile) else {
+            throw Self.fail("LTX_ROI_MXFP8_TILE must be auto, 32, 64 or 128x64")
+        }
+        let largest = requestedTile == "auto" || requestedTile == "128x64"
+            ? library.makeFunction(name: "mx_linear_direct_128x64") : nil
+        let wider = requestedTile == "32" ? nil : library.makeFunction(name: "mx_linear_direct_64x64")
+        if requestedTile == "128x64", largest == nil { throw Self.fail("128x64 kernel not found in metallib") }
+        if requestedTile == "64", wider == nil { throw Self.fail("64x64 kernel not found in metallib") }
+        tile = largest != nil || wider != nil ? 64 : 32
+        rowTile = largest != nil ? 128 : tile
+        threads = largest != nil ? 256 : 128
+        guard let function = largest ?? wider ?? library.makeFunction(name: "mx_linear_direct") else {
+            throw Self.fail("missing mx_linear_direct kernel")
+        }
+        kernel = try device.makeComputePipelineState(function: function)
+        catalog = try JSONDecoder().decode(Catalog.self,
+            from: Data(contentsOf: directory.appendingPathComponent("catalog.json")))
+        guard catalog.format == "mioh-mxfp8-e4m3-k32-v1", catalog.loraSHA256.count == 64,
+              catalog.layers.count == 48,
+              catalog.layers.enumerated().allSatisfy({ $0.element.prefix == "layer\($0.offset)." }),
+              catalog.linears.count == 480,
+              Set(catalog.linears.map(\.name)).count == 480 else {
+            throw Self.fail("catalog must cover all 48 layers, ten distinct base projections each")
+        }
+        // Catalog paths must be relative and remain inside this portable pack.
+        func resolved(_ path: String) throws -> URL {
+            let value = directory.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()
+            let root = directory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+            guard !path.hasPrefix("/"), value.path.hasPrefix(root) else {
+                throw Self.fail("payload escapes pack: \(path)")
+            }
+            return value
+        }
+        func mapped(_ url: URL, bytes: Int) throws -> any MTLBuffer {
+            let fd = open(url.path, O_RDONLY)
+            guard fd >= 0 else { throw Self.fail("cannot open \(url.path)") }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_size == bytes, bytes > 0 else {
+                throw Self.fail("incorrect payload size: \(url.lastPathComponent)")
+            }
+            let page = Int(getpagesize()), padded = (bytes + page - 1) / page * page
+            let pointer = mmap(nil, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)
+            guard pointer != MAP_FAILED, let pointer else { throw Self.fail("mmap failed") }
+            guard let buffer = device.makeBuffer(bytesNoCopy: pointer, length: padded,
+                options: .storageModeShared, deallocator: { munmap($0, $1) }) else {
+                munmap(pointer, padded)
+                throw Self.fail("cannot map weight buffer")
+            }
+            return buffer
+        }
+        var projections: [String: Projection] = [:]
+        for entry in catalog.linears {
+            guard entry.n > 0, entry.n <= 16384, entry.n % 32 == 0,
+                  entry.k > 0, entry.k <= 16384, entry.k % 128 == 0 else {
+                throw Self.fail("invalid projection shape: \(entry.name)")
+            }
+            let path = try resolved(entry.path)
+            projections[entry.name] = try Projection(n: entry.n, k: entry.k,
+                packed: mapped(path.appendingPathComponent("q.bin"), bytes: entry.n * entry.k),
+                scales: mapped(path.appendingPathComponent("scales.bin"), bytes: entry.n * entry.k / 32),
+                bias: mapped(path.appendingPathComponent("bias.bin"), bytes: entry.n * 2))
+        }
+        self.projections = projections
+        weights = try catalog.layers.map { spec in
+            let loaded = try loadArrays(url: resolved(spec.path).appendingPathComponent("rest.safetensors"))
+            // A missing adapter must never quietly become a base-only model.
+            for name in ["attn1.to_q", "attn1.to_k", "attn1.to_v", "attn1.to_out.0",
+                         "attn2.to_q", "attn2.to_k", "attn2.to_v", "attn2.to_out.0",
+                         "ff.net.0.proj", "ff.net.2"] {
+                guard projections[spec.prefix + name] != nil,
+                      let down = loaded[name + ".lora_down"], let up = loaded[name + ".lora_up"],
+                      down.ndim == 2, up.ndim == 2, down.dim(0) == up.dim(1),
+                      down.dim(1) == projections[spec.prefix + name]!.k,
+                      up.dim(0) == projections[spec.prefix + name]!.n else {
+                    throw Self.fail("missing/mismatched base or separate LoRA: \(spec.prefix + name)")
+                }
+            }
+            let shapes = ["scale_shift_table": [9, 4096], "prompt_scale_shift_table": [2, 4096],
+                          "attn1.q_norm.weight": [4096], "attn1.k_norm.weight": [4096],
+                          "attn2.q_norm.weight": [4096], "attn2.k_norm.weight": [4096],
+                          "attn1.to_gate_logits.weight": [32, 4096], "attn1.to_gate_logits.bias": [32],
+                          "attn2.to_gate_logits.weight": [32, 4096], "attn2.to_gate_logits.bias": [32]]
+            for (name, shape) in shapes where loaded[name]?.shape != shape {
+                throw Self.fail("missing/mismatched residual weight: \(spec.prefix + name)")
+            }
+            eval(Array(loaded.values))
+            return loaded
+        }
+        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, separate LoRA, Metal 4.1 + MLX; tile \(rowTile)x\(tile); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
+    }
+
+    private func linear(_ x: MLXArray, _ name: String, layer: Int) throws -> MLXArray {
+        try Task.checkCancellation()
+        let w = weights[layer]
+        var out: MLXArray
+        if let p = projections[catalog.layers[layer].prefix + name] {
+            guard x.ndim == 2, x.dim(1) == p.k, x.dim(0) > 0, x.dim(0) % 32 == 0 else {
+                throw Self.fail("unsupported activation shape \(x.shape) for \(name)")
+            }
+            let boundaryStart = stamp()
+            let input = x.asType(.bfloat16).asType(.float16).contiguous()
+            let output = MLXArray.zeros([x.dim(0), p.n], dtype: .uint16)
+            let evalStart = stamp()
+            eval(input, output)
+            record("input_eval_including_pending_MLX", evalStart)
+            let bridgeStart = stamp()
+            guard let ib = input.asMTLBuffer(device: device, noCopy: true),
+                  let ob = output.asMTLBuffer(device: device, noCopy: true),
+                  let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                throw Self.fail("unavailable GPU buffer/command")
+            }
+            record("buffer_bridge", bridgeStart)
+            let encodeStart = stamp()
+            encoder.setComputePipelineState(kernel)
+            for (index, buffer) in [ib, p.packed, p.scales, p.bias, ob].enumerated() {
+                encoder.setBuffer(buffer, offset: 0, index: index)
+            }
+            var dims = SIMD4<UInt32>(UInt32(x.dim(0)), UInt32(p.n), UInt32(p.k), 0)
+            encoder.setBytes(&dims, length: 16, index: 5)
+            encoder.dispatchThreadgroups(MTLSize(width: (p.n + tile - 1) / tile, height: (x.dim(0) + rowTile - 1) / rowTile, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            encoder.endEncoding()
+            record("encode_CPU", encodeStart)
+            let waitStart = stamp()
+            // Unique evaluated MLX buffers remain alive and unmodified until Metal completes.
+            withExtendedLifetime((input, output, ib, ob)) {
+                command.commit()
+                command.waitUntilCompleted()
+            }
+            record("commit_and_wait_wall", waitStart)
+            if profilePath != nil {
+                profile["TensorOps_GPU", default: 0] += command.gpuEndTime - command.gpuStartTime
+                profileCalls += 1
+            }
+            record("linear_boundary_wall", boundaryStart)
+            if let error = command.error { throw error }
+            out = output.view(dtype: .bfloat16)
+        } else {
+            guard let weight = w[name + ".weight"], let bias = w[name + ".bias"] else {
+                throw Self.fail("missing projection \(name)")
+            }
+            out = addMM(bias, x, weight.T)
+        }
+        if let down = w[name + ".lora_down"], let up = w[name + ".lora_up"] {
+            if down.dtype == .float32 {
+                out = (out.asType(.float32) + matmul(matmul(x.asType(.float32), down.T), up.T)).asType(out.dtype)
+            } else {
+                out = out + matmul(matmul(x, down.T), up.T)
+            }
+        }
+        return out
+    }
+
+    private func rms(_ x: MLXArray, weight: MLXArray? = nil) -> MLXArray {
+        let f = x.asType(.float32)
+        var out = f * rsqrt((f * f).mean(axis: -1, keepDims: true) + 1e-6)
+        if let weight { out = out * weight.asType(.float32) }
+        return out.asType(x.dtype)
+    }
+
+    private func attention(_ x: MLXArray, context: MLXArray, name: String, layer: Int,
+                           cosine: MLXArray? = nil, sine: MLXArray? = nil, skip: Bool = false) throws -> MLXArray {
+        let n = x.dim(0), w = weights[layer]
+        var q = try rms(linear(x, name + ".to_q", layer: layer), weight: w[name + ".q_norm.weight"])
+            .reshaped([n, 32, 128]).transposed(1, 0, 2)
+        var k = try rms(linear(context, name + ".to_k", layer: layer), weight: w[name + ".k_norm.weight"])
+            .reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        let v = try linear(context, name + ".to_v", layer: layer).reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        if let cosine, let sine {
+            func rotate(_ value: MLXArray) -> MLXArray {
+                let pair = value.split(parts: 2, axis: -1)
+                return concatenated([pair[0] * cosine - pair[1] * sine,
+                                     pair[0] * sine + pair[1] * cosine], axis: -1)
+            }
+            q = rotate(q); k = rotate(k)
+        }
+        var attended = MLXFast.scaledDotProductAttention(queries: q.expandedDimensions(axis: 0),
+            keys: k.expandedDimensions(axis: 0), values: v.expandedDimensions(axis: 0),
+            scale: Float(1 / sqrt(128.0)), mask: nil)[0]
+        // ltx-core STG replaces attention with V before the gate; it does not erase the residual.
+        if skip { attended = v }
+        let gate = try 2 * sigmoid(linear(x, name + ".to_gate_logits", layer: layer))
+        return try linear((attended.transposed(1, 0, 2) * gate.expandedDimensions(axis: -1))
+            .reshaped([n, 4096]), name + ".to_out.0", layer: layer)
+    }
+
+    func run(x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray,
+             context: MLXArray, cosine: MLXArray, sine: MLXArray, stgBlocks: Set<Int>,
+             paired: Bool = false, skip: Bool = false) throws -> (MLXArray, MLXArray?) {
+        let runStart = stamp()
+        defer { record("run_wall", runStart); saveProfile() }
+        guard !stgBlocks.isEmpty, stgBlocks.allSatisfy({ (0..<48).contains($0) }) else {
+            throw Self.fail("invalid STG blocks")
+        }
+        let m = modulation.asType(.bfloat16), rows = rowSelect.asType(.bfloat16)
+        let pm = promptModulation.asType(.bfloat16), ctx = context.asType(.bfloat16)
+        let c = cosine.asType(.bfloat16), s = sine.asType(.bfloat16)
+        func segment(_ start: MLXArray, _ range: Range<Int>, perturbed: Bool) throws -> MLXArray {
+            var hidden = start
+            for layer in range {
+                try Task.checkCancellation()
+                let w = weights[layer]
+                guard let table = w["scale_shift_table"], let prompt = w["prompt_scale_shift_table"] else {
+                    throw Self.fail("missing modulation tables")
+                }
+                let ada = (table.asType(.float32).expandedDimensions(axis: 0) + m.asType(.float32)).asType(hidden.dtype)
+                let perToken = matmul(rows, ada.reshaped([ada.dim(0), -1])).reshaped([-1, 9, 4096])
+                let normalized = rms(hidden) * (1 + perToken[0..., 1, 0...]) + perToken[0..., 0, 0...]
+                hidden = try hidden + attention(normalized, context: normalized, name: "attn1", layer: layer,
+                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer)) * perToken[0..., 2, 0...]
+                let promptParts = (prompt + pm).split(parts: 2, axis: 0).map { $0.squeezed(axis: 0) }
+                hidden = try hidden + attention(rms(hidden) * (1 + perToken[0..., 7, 0...]) + perToken[0..., 6, 0...],
+                    context: ctx * (1 + promptParts[1]) + promptParts[0], name: "attn2", layer: layer) * perToken[0..., 8, 0...]
+                let ff = try MLXNN.geluApproximate(linear(rms(hidden) * (1 + perToken[0..., 4, 0...]) + perToken[0..., 3, 0...],
+                    "ff.net.0.proj", layer: layer))
+                hidden = try hidden + linear(ff, "ff.net.2", layer: layer) * perToken[0..., 5, 0...]
+            }
+            // Checked per segment, not per projection: NaN and Inf carry through to the hidden state.
+            let finite = isFinite(hidden).all()
+            eval(hidden, finite)
+            guard finite.item(Bool.self) else { throw Self.fail("nonfinite hidden state") }
+            return hidden
+        }
+        if paired {
+            let branch = stgBlocks.min()!
+            let common = try segment(x.asType(.bfloat16), 0..<branch, perturbed: false)
+            let conditional = try segment(common, branch..<48, perturbed: false)
+            let perturbed = try segment(common, branch..<48, perturbed: true)
+            return (conditional.asType(.float32), perturbed.asType(.float32))
+        }
+        return (try segment(x.asType(.bfloat16), 0..<48, perturbed: skip).asType(.float32), nil)
+    }
+}

@@ -2,6 +2,40 @@
 
 ## 2026-10-29
 
+* **Live export measured**: [streaming I/O](investigations/roi-live-streaming-io-20261029.md) — actual30-frame ROI calls~56s, denoise~49s. No swap traffic in90s; ~124GB process reads. Internal disk~1.4...2.1GB/s, Project_HD nearly idle. Original-model relocation does not remove internal resource reloads. Running export unchanged.
+
+* **MXFP8 shared activation buffers**: [layer pilot follow-up](decisions/roi-mxfp8-layer-lora-pilot.md) — direct MLX/Metal aliases remove CPU tensor conversion/copies. Four-layer output bytes unchanged, 1.159 -> 0.967/0.988 s and peak 1.252 -> 0.951/0.942 GiB. Queue synchronization remains; current Core AI is still faster, app unchanged.
+
+* **MXFP8 with real LoRA layers**: [one/four-layer pilot](decisions/roi-mxfp8-layer-lora-pilot.md) — 40 base projections run packed; adapters unchanged. Mapped BF16 interop preserves control outputs; post-call Metal allocation 2.406 -> 1.437 GiB versus dense bridge. Mapping improves dense too; full-server/visual quality untested, app unchanged.
+
+* **All four public Apple candidates tested**: [memory trials](decisions/roi-apple-new-memory-trials.md) — output-view reuse, streaming FlashAttention, native MXFP8/4 scale planes, and Core AI AOT. Full-server reuse parity passes but peak saves only ~19 MiB; all production defaults/packs unchanged.
+
+* **Memory-first packed kernels**: [Q4/Q8 Metal tile pilot](decisions/roi-coreai-quantized-metal-tiles.md) — public custom Core AI kernels avoid full dense weight expansion. Warm Q4/Q8 single-Linear savings ~173/44 MiB; Q8 cold specialization peaked 4.16 GiB in the standard path. No application deployment or full-DiT claim.
+
+* **Eight-bit-to-eight-bit comparison**: [1750 engine pilot](decisions/roi-1750-int8-engine-comparison.md) — Core AI ~238 ms, bounded-cache MLX ~277 ms, Core ML ~230 ms for four layers. No clear memory win or ANE assignment supports replacement; production unchanged.
+
+* **Stopped export; MLX memory pilot**: [MLX quantized DiT](decisions/roi-mlx-quantized-memory-pilot.md) — stopped UI and all children verified. Separate-LoRA Q8/Q4 layer weights 279/151 MiB versus bf16 519 MiB; numeric differences favor Q8, no full-model adoption yet.
+
+* **Paired STG groups deployed for next launch**: [Memory-first policy](decisions/roi-memory-first-policy.md) — four complete synthetic runs preserve byte parity; loads 51 to 36, observed denoise 76.2...76.4 to 49.0...61.8 seconds with higher footprint. Atomic pack-runtime replacement leaves active server on its old executable inode.
+
+* **Generic-shape option rejected**: [Memory-first policy](decisions/roi-memory-first-policy.md) — native default/frequent/frequent/default group00 probe shows slower warmed invocation, higher footprint and 0.54% hidden-state difference with expectFrequentReshapes; production unchanged.
+
+* **Low GPU utilization reproduced**: [Memory-first policy](decisions/roi-memory-first-policy.md) — live two-plus-two export averages 48.65% over 20 samples with little swap traffic. Matching dSYM sampling confirms module reload plus first-inference MPSGraph preparation; proposes paired conditional/STG execution per loaded group, not yet implemented.
+
+* **User tuning**: [Memory-first policy](decisions/roi-memory-first-policy.md) — default streaming chunk reduced to two current plus two prefetched functions, bounded to four; earlier three-plus-three results remain separately labelled.
+
+* **Bounded DiT residency**: [Memory-first policy](decisions/roi-memory-first-policy.md) — native lifetime probes and 33-frame v6 inference show byte-identical output with streaming. User-requested current-three/next-three prefetch bounds resident function count to six; peak footprint 12.00 to 4.95 GiB in the synthetic test, with additional load time.
+
+* **User priority**: [Memory-first policy](decisions/roi-memory-first-policy.md) — deployed native lane/ring and child MLX cache limits with backups; suspended ANE additions and did not substitute INT8/FP8 based on storage-only savings.
+
+* **Apple layout probe**: [Full LTX block](decisions/roi-block-apple-ane-layout.md) — B,C,1,S, per-head einsum and Conv2d retain float32 parity; all 1251 nonconstant ops assigned to ANE, 145 ms prepacked versus 59 ms production GPU. Retained production path.
+
+* **Partition sweep**: [FFN ANE channel partitions](decisions/roi-ffn-ane-conv-layout.md) — stopped-host 1024/2048/4096 candidates take 104/102/142 ms; none approaches current GPU FFN latency.
+
+* **Repeat measurement**: [FFN ANE channel partitions](decisions/roi-ffn-ane-conv-layout.md) — after app processing stopped, GPU 30.26 ms vs ANE candidate 102.22 ms; low GPU activity during ANE-only replay, no production replacement.
+
+* **Measurement**: [FFN ANE channel partitions](decisions/roi-ffn-ane-conv-layout.md) — partitioned 1x1 convolutions change compute-plan placement to ANE; application contention discovered, no production speed claim. VAE stacked-time and CPU-unpatchify follow-ups gave no gain.
+
 * **Validation**: [VAE ANE parity and optimization](decisions/roi-vae-ane-validation-and-optimization.md)
   — compared production Swift MLX on three temporal probes, tested GPU/ANE overlap, two Conv2d decompositions and fixed-shape compilation hints; retained MLX production path.
 
@@ -556,3 +590,47 @@
   for the Core AI DiT groups (LTX_ROI_COREAI_COMPUTE=ane) specialised fine but ran at GPU speed (157 vs 165 s), i.e.
   the groups do not run on the ANE; DiT and VAE share the GPU, so overlapping them would not help. The temporal
   VAE tiling (tile 8, overlap 1) is speed- and output-neutral.
+
+- 2026-10-29: Full48 MXFP8 direct replay stays resident (9.028 s warm, 12 KiB reads, no swap); added experimental full-sampler worker for neutral fps measurement. Bounded retained-function A/B and unsafe AIModel retention documented.
+
+- 2026-10-29: MXFP8 complete neutral ROI sampler: 512/33/3step/STG28 warm 55.98→47.48s (0.590→0.695fps), 1.179x. Cold slower; output differs; no installed-app change. See MXFP8 pilot and full-server summary.
+
+- 2026-10-29: Native resident MXFP8 implemented/deployed for current v6 ROI Refine selection, preserving Core AI fallback. Swift output byte-identical to Python prototype; warm 56.37→45.02s (1.252x), 384/CFG3/aspect/cancel checks pass. No Python runtime; signed-app verification passes. See MXFP8 decision.
+
+- 2026-10-29: Reproduced reference block/temporal residual re-entry through ROI color/stabilization postprocessing on neutral synthetic arrays. Current structure-guide uses BasicVSR++ reference, not original-mosaic fallback. No production changes; actual-file attribution still pending.
+
+- 2026-10-30: At user request, deployed default ROI Refine output-correction bypass (colour=false, neighbour radius1, Apple temporal filter0); real enhancer/fixture-server integration verifies sampling/geometry retained and explicit old-mode opt-in. Native-helper build/signature verified, no video export run.
+
+- 2026-10-30: Deployed ROI-only aligned bf16 VAE to mioh packs; exact standalone parity, old-path opt-out parity, scope tests and installed server check. See decisions/roi-aligned-bf16-vae-deployment.md.
+
+- 2026-10-30: Profiled MXFP8 MLX/Metal boundaries and swept TensorOps tiles through256x256; selected64x64 for~20% lower warm512-canvas denoise with exact output parity. Rejected QKV batching and larger tiles. See decisions/roi-mxfp8-tensorops-tiles.md.
+
+- 2026-10-30: Added tested preserve-restoration mode and original-unmasked-annulus colour matching, per user direction. Shape reference retained; timestep identity and legacy parity verified. See decisions/roi-preserve-restoration-and-surroundings-colour.md.
+
+2026-10-30: Diagnosed silent ROI canvas ceiling fallback; generated and checked v6 768/1024 constants for every offered frame window. See decisions/roi-large-canvas-constants-v6.md.
+
+2026-10-30: Diagnosed1024 white ROI as the M5 NAX split-K dtype bug in aligned VAE convolutions. Guarded the affected matmul; before/after regression and full-sampler content checks. See decisions/roi-1024-vae-nax-splitk.md.
+
+2026-10-31: Live Metal trace and CPU wait sampling without runtime changes; distinguished CPU completion waits from GPU execution gaps and measured observer effects. See decisions/roi-live-metal-waits-20261031.md.
+
+2026-11-05: Recorded synthetic M5 Pro Pruna aligned-BF16/FP16 trials; both rejected, original packs retained.
+
+2026-11-05: Recorded BF16 Pruna TensorOps isolated and integrated synthetic measurements; no production pack deployed.
+
+2026-11-05: Pruna TensorOps v2 reduces waits/layout copies; synthetic full-pipeline gain about 1%; saved optional trial pack, no app switch.
+
+2026-11-05: Recorded v8 LTX encoder ANE fixed/causal-streaming placement, 121-frame timings, FP16 range failures and layout corrections; no deployment.
+
+2026-11-05: Dynamic-range/rank-4 Encoder ANE final121 probe: ~8.4 s, 57.6% latent L2 drift vs production; rejected, GPU pack retained.
+
+2026-11-05: Encoder GPU input/weight packing reduces synthetic121 v8+Pruna median 11.221 -> 9.353 s with byte-identical output; optional pack verified and runtime backed up on PC, app selection unchanged.
+
+2026-11-05: Pruna packed GPU path passes causal/noncausal cache tests and full-pipeline byte comparison; median 9.285 -> 8.617 s with encoder optimization already enabled. New optional pack verified and runtime backed up on PC.
+
+2026-11-05: Encoder norm/activation plus packed-VAE bias/residual compile reduces synthetic121 median8.495 ->8.145 s, byte-identical; reverse-order installed run and 2 targeted tests pass; optional fused pack/runtime PC backup saved.
+
+2026-11-06: v8 head48 falls back from fused SDPA. Zero-padding to64 with original scaling gives DiT~0.56s and pipeline~7.2s; nonzero final L2 drift0.26% disclosed in optional pack; Double-reference test, installed smoke and PC backup verified.
+
+2026-11-06: Encoder implicit spatial padding + Pruna fused GPU preparation: synthetic121 median7.122 ->6.916s; reverse order confirms, output matches previous fast-Attention candidate. Encoder active peak+2.4GB documented; tests, installed pack and PC backup verified.
+
+2026-11-06: Encoder keeps MLX Winograd transforms, shares one T+2 input transform across3 temporal taps, and moves the64 transformed GEMMs to MPP TensorOps: exact F9/F121 latent and final synthetic output, encoder3.918 ->2.927s, pipeline7.018 ->6.009s. Optional installed pack, fallback, tests and PC runtime/source backup verified; app selection unchanged.

@@ -37,3 +37,16 @@ cd .xcodebuild/Build/Products/Release && ./ltx-video ...
 
 [1] Validated live in the PR #36 campaign — see
 [the investigation](/docs/knowledge/investigations/lipdub-segmentation-asks-2026-07.md).
+
+
+## Current vendored loader workaround verified 2026-11-05
+
+The current metal/device.cpp searches for a colocated `mlx.metallib` before
+SwiftPM bundles. A release `swift test` run failed its bundle search even
+though the matching bundle existed under the test Resources directory.
+Copying `.build/release/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib`
+to `.build/release/LTXVideoTests.xctest/Contents/MacOS/mlx.metallib` allowed
+`swift test -c release --filter ROIPackedVAEConvolutionTests` to pass.
+Use the metallib from the same build/revision. This is a local build-artifact
+workaround, not a change to model/runtime source or a guarantee for older
+loaders; the earlier July observations above describe their revision.

@@ -12,13 +12,16 @@ struct ROIVAEDecodeBenchmark: AsyncParsableCommand {
     @Option(name: .long) var latents: String
     @Option(name: .long) var output: String
     @Option(name: .long) var repeats: Int = 2
+    @Option(name: .long, help: "Experimental fixed 33/57-frame Core ML ANE decoder") var aneModel: String?
+    @Option(name: .long) var temporalTileSize: Int = 8
     mutating func run() async throws {
         var memory = MemoryOptimizationConfig.light
-        memory.vaeTemporalTileSize = 8
+        memory.vaeTemporalTileSize = max(2, temporalTileSize)
         memory.vaeTemporalTileOverlap = 1
         let pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
         try await pipeline.loadVideoVAEOnly(path: vae)
-        try await pipeline.benchmarkROIVideoDecoder(latentsPath: latents, outputDirectory: output, repeats: repeats)
+        try await pipeline.benchmarkROIVideoDecoder(latentsPath: latents, outputDirectory: output,
+                                                  repeats: repeats, aneModelPath: aneModel)
     }
 }
 
@@ -268,6 +271,7 @@ struct ROIRefineSceneRequest: Decodable {
     /// the original mosaic crop and the server derives the low-passed reference from this one.
     let structureGuide: String?
     let preserveRestoration: Bool?
+    let maximumNoiseSigma: Float?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -311,7 +315,8 @@ struct ROIRefineServer: AsyncParsableCommand {
                     aspect: request.aspect ?? 1, cropSide: request.cropSide ?? 512,
                     outputSide: request.outputSide ?? ROIRefineSession.outputSide,
                     maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42,
-                    steps: request.steps, structureGuide: guide)
+                    steps: request.steps, structureGuide: guide,
+                    preserveRestoration: request.preserveRestoration ?? false, maximumNoiseSigma: request.maximumNoiseSigma ?? 0.5)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
                 let timing = session.lastSceneTiming
                 session.releaseCache()

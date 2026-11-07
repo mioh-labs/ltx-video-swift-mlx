@@ -107,3 +107,7 @@ it would need a separate process per case (e.g. spawning the CLI, as the
 manual verification above did) rather than an in-process `XCTest`/swift-testing
 case. No automated test exercises the actual M5 kernel bug either way (this
 repo has no M5 hardware).
+
+# ROI VAE exposure discovered 2026-10-30
+
+This is not restricted to text connectors. Four-frame aligned ROI decoder convolutions at1024px hit M=4096,N=1024,K=27648 in the first1024-channel resblock. The same existing hardware detector now also guards the exact affected patch-matmul shapes in ROIAlignedVAEDecode. Shape/finite-only checks after output clipping had missed saturation; constant-input content checks and a large-convolution before/after test cover it now. See [1024 ROI VAE failure](../decisions/roi-1024-vae-nax-splitk.md).

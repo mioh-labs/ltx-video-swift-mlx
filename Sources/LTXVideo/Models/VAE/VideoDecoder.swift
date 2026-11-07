@@ -11,7 +11,10 @@ import MLXRandom
 
 /// Pixel normalization across channels (parameter-free)
 func vaePixelNorm(_ x: MLXArray, eps: Float = 1e-8) -> MLXArray {
-    let meanSquared = MLX.mean(x * x, axis: 1, keepDims: true)
+    // mioh ROI aligned bf16 decode
+    let meanSquared = ROIAlignedVAEDecode.active
+        ? MLX.mean((x * x).asType(.float32), axis: 1, keepDims: true).asType(x.dtype)
+        : MLX.mean(x * x, axis: 1, keepDims: true)
     return x / MLX.sqrt(meanSquared + eps)
 }
 
@@ -38,13 +41,16 @@ class VAEResBlock3d: Module {
         let residual = x
 
         var h = vaePixelNorm(x)
-        h = MLXNN.silu(h)
+        h = ROIAlignedVAEDecode.silu(h)
         h = conv1(h, causal: causal)
 
         h = vaePixelNorm(h)
-        h = MLXNN.silu(h)
+        h = ROIAlignedVAEDecode.silu(h)
+        if ROIPackedVAEConvolution.fuseResidual, let op = ROIPackedVAEConvolution.current,
+           op.backend == "packed", op.causalMode == causal {
+            return op.withResidual(residual) { conv2(h, causal: causal) }
+        }
         h = conv2(h, causal: causal)
-
         return h + residual
     }
 }
@@ -200,6 +206,7 @@ func unpatchify(
 ///
 /// Frame formula: output_frames = 8 * (latent_frames - 1) + 1
 class VideoDecoder: Module {
+    var roiAlignedDecode = false
     let patchSize: Int
     let causal: Bool
 
@@ -269,6 +276,12 @@ class VideoDecoder: Module {
     }
 
     func callAsFunction(_ sample: MLXArray) -> MLXArray {
+        ROIAlignedVAEDecode.$active.withValue(roiAlignedDecode && sample.dtype == .bfloat16 && !causal) {
+            decode(sample)
+        }
+    }
+
+    private func decode(_ sample: MLXArray) -> MLXArray {
         LTXDebug.log("VAE Decoder input: \(sample.shape)")
 
         var x = sample
@@ -276,7 +289,13 @@ class VideoDecoder: Module {
         // Denormalize latent using per-channel statistics
         let meanExp = meanOfMeans.asType(.float32).reshaped([1, -1, 1, 1, 1])
         let stdExp = stdOfMeans.asType(.float32).reshaped([1, -1, 1, 1, 1])
-        x = (x.asType(.float32) * stdExp + meanExp).asType(x.dtype)
+        if ROIAlignedVAEDecode.active {
+            let product = x * stdExp.asType(x.dtype)
+            MLX.eval(product)
+            x = product + meanExp.asType(x.dtype)
+        } else {
+            x = (x.asType(.float32) * stdExp + meanExp).asType(x.dtype)
+        }
         LTXDebug.log("After denormalize: mean=\(x.mean().item(Float.self))")
         dumpTensor(x, name: "after_denorm")
 
@@ -301,7 +320,7 @@ class VideoDecoder: Module {
 
         // Final norm + activation
         x = vaePixelNorm(x)
-        x = MLXNN.silu(x)
+        x = ROIAlignedVAEDecode.silu(x)
 
         // Conv out
         x = convOut(x, causal: causal)

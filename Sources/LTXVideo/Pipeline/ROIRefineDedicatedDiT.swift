@@ -28,6 +28,8 @@ final class DedicatedDiTAttention: Module {
         _toOut.wrappedValue = Linear(dim, dim)
     }
 
+    private var packedQKV: (weight: MLXArray, bias: MLXArray)?
+
     func callAsFunction(_ x: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
         let batch = x.dim(0), tokens = x.dim(1)
         func splitHeads(_ value: MLXArray) -> MLXArray {
@@ -37,11 +39,28 @@ final class DedicatedDiTAttention: Module {
             let pair = value.split(parts: 2, axis: -1)
             return concatenated([pair[0] * cosine - pair[1] * sine, pair[0] * sine + pair[1] * cosine], axis: -1)
         }
-        let q = rotate(splitHeads(dedicatedRMS(toQ(x))))
-        let k = rotate(splitHeads(dedicatedRMS(toK(x))))
-        let v = splitHeads(toV(x))
-        let attended = MLXFast.scaledDotProductAttention(
-            queries: q, keys: k, values: v, scale: Float(1 / Double(headDim).squareRoot()), mask: nil)
+        let projected: [MLXArray]
+        if DedicatedDiTGPUProbe.packQKV, let qb=toQ.bias, let kb=toK.bias, let vb=toV.bias {
+            let packed: (weight: MLXArray, bias: MLXArray)
+            if let cached=packedQKV { packed=cached }
+            else {
+                packed=(concatenated([toQ.weight,toK.weight,toV.weight],axis:0).contiguous(),
+                        concatenated([qb,kb,vb],axis:0).contiguous())
+                eval(packed.weight,packed.bias)
+                packedQKV=packed
+            }
+            projected=addMM(packed.bias,x,packed.weight.T).split(parts:3,axis:-1)
+        } else { projected=[toQ(x),toK(x),toV(x)] }
+        let q = rotate(splitHeads(dedicatedRMS(projected[0])))
+        let k = rotate(splitHeads(dedicatedRMS(projected[1])))
+        let v = splitHeads(projected[2])
+        let attended: MLXArray
+        if DedicatedDiTGPUProbe.padAttention && headDim == 48 {
+            attended=DedicatedDiTGPUProbe.paddedAttention(q,k,v)
+        } else {
+            attended = MLXFast.scaledDotProductAttention(
+                queries:q,keys:k,values:v,scale:Float(1/Double(headDim).squareRoot()),mask:nil)
+        }
         let gate = 2 * sigmoid(toGate(x)).transposed(0, 2, 1).expandedDimensions(axis: -1)
         return toOut((attended * gate).transposed(0, 2, 1, 3).reshaped([batch, tokens, -1]))
     }
@@ -65,6 +84,12 @@ final class DedicatedDiTBlock: Module {
         let p = table + modulation
         func at(_ index: Int) -> MLXArray { p[0..., index ..< index + 1] }
         var x = x
+        if DedicatedDiTGPUProbe.fuse {
+            let value = attention(DedicatedDiTGPUProbe.modulate(x,at(1),at(0)),cosine:cosine,sine:sine)
+            x = DedicatedDiTGPUProbe.residual(x,value,at(2))
+            let hidden = geluApproximate(ffIn(DedicatedDiTGPUProbe.modulate(x,at(4),at(3))))
+            return DedicatedDiTGPUProbe.residual(x,ffOut(hidden),at(5))
+        }
         x = x + attention(dedicatedRMS(x) * (1 + at(1)) + at(0), cosine: cosine, sine: sine) * at(2)
         let hidden = geluApproximate(ffIn(dedicatedRMS(x) * (1 + at(4)) + at(3)))
         return x + ffOut(hidden) * at(5)
@@ -73,7 +98,8 @@ final class DedicatedDiTBlock: Module {
 
 /// x / sqrt(mean(x^2) + eps) over the last axis, with no learned weight (mlx's fast.rms_norm with weight None).
 func dedicatedRMS(_ x: MLXArray) -> MLXArray {
-    x * rsqrt((x * x).mean(axis: -1, keepDims: true) + 1e-6)
+    if DedicatedDiTGPUProbe.fuse { return DedicatedDiTGPUProbe.rms(x) }
+    return x * rsqrt((x * x).mean(axis: -1, keepDims: true) + 1e-6)
 }
 
 /// With `inputWidth: pixelTubelet` it is lada's PixelDedicatedDiT: the reference's pixels in, through `pixelTokens`,
@@ -299,6 +325,10 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         pipeline = LTXPipeline(model: .distilled, memoryOptimization: memory)
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
         let encoderLayers = settings["encoderLayers"] as? Int ?? 0
+        let referenceTAE = settings["referenceEncoder"] as? String == "taeltx2_3"
+        guard !referenceTAE || (!pixelInput && !directInput) else {
+            throw LTXError.invalidConfiguration("referenceEncoder is only supported for latent guide packs")
+        }
         let tae = settings["encoder"] as? String == "taeltx2_3"
         guard (encoderLayers == 0 && !tae) || pixelInput || directInput else {
             throw LTXError.invalidConfiguration("dedicatedDiT encoderLayers and encoder need \"input\": \"pixels\"")
@@ -319,8 +349,8 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
             })
         }
         pixelEncoder = encoderLayers > 0 ? DedicatedPixelEncoder(layers: encoderLayers, heads: heads, headDim: headDim) : nil
-        taeEncoder = tae ? TAELTXEncoder(prefixPad: directInput) : nil
-        if let encoder: Module = pixelEncoder ?? taeEncoder {
+        taeEncoder = (tae || referenceTAE) ? TAELTXEncoder(prefixPad: directInput) : nil
+        if !referenceTAE, let encoder: Module = pixelEncoder ?? taeEncoder {
             try encoder.update(parameters: ModuleParameters.unflattened(part("encoder.")), verify: .all)
             try model.update(parameters: ModuleParameters.unflattened(part("dit.")), verify: .all)
             eval(encoder.parameters())
@@ -329,9 +359,18 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         } else {
             try model.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
         }
+        if referenceTAE, let encoder = taeEncoder {
+            guard let file = settings["referenceEncoderWeights"] as? String,
+                  URL(fileURLWithPath: file).lastPathComponent == file else {
+                throw LTXError.invalidConfiguration("referenceEncoderWeights must name a file in the pack")
+            }
+            let weights = try loadArrays(url: pack.appendingPathComponent(file)).mapValues { $0.asType(.float32) }
+            try encoder.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+            eval(encoder.parameters())
+        }
         eval(model.parameters())
         let decoderName = environment["LTX_DEDICATED_DECODER"] ?? settings["decoder"] as? String ?? "ltx"
-        let decoderType = vaeType ?? .float32
+        let decoderType: DType = decoderName == "pruna" && environment["LTX_DEDICATED_PRUNA_FP16"] == "1" ? .float16 : vaeType ?? .float32
         func loaded<M: Module>(_ module: M) throws -> M {
             guard let file = settings["decoderWeights"] as? String else {
                 throw LTXError.invalidConfiguration("decoder \(decoderName) needs dedicatedDiT decoderWeights")
@@ -360,7 +399,9 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         let input = vaeType.map { latent.asType($0) } ?? latent
         switch decoder {
         case .ltx: return await pipeline.decodeFrames(latent: input)
-        case .pruna(let pruna): return pruna.frames(latent: input)
+        case .pruna(let pruna):
+            let fp16 = ProcessInfo.processInfo.environment["LTX_DEDICATED_PRUNA_FP16"] == "1"
+            return pruna.frames(latent: fp16 ? latent.asType(.float16) : input)
         case .taeWide(let tae): return tae.frames(latent: input)
         }
     }
@@ -502,8 +543,15 @@ public final class ROIRefineDedicatedSession: @unchecked Sendable {
         }
         let encodeStart = Date()
         let clip = reference.transposed(3, 0, 1, 2).expandedDimensions(axis: 0)
-        let latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
-            .asType(.float32)
+        let latent: MLXArray
+        if let encoder = taeEncoder {
+            // Public TAE returns normalized LTX tokens; retain its original end padding.
+            latent = encoder(reference).reshaped([1, (windowFrames - 1) / 8 + 1,
+                Self.canvas / 32, Self.canvas / 32, DedicatedDiT.latentChannels]).transposed(0, 4, 1, 2, 3)
+        } else {
+            latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
+                .asType(.float32)
+        }
         MLX.eval(latent)
         timing.encode += Date().timeIntervalSince(encodeStart)
         let denoiseStart = Date()

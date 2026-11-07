@@ -245,8 +245,28 @@ class Conv3dFull: Module {
     }
 
     func callAsFunction(_ x: MLXArray, causal: Bool = false) -> MLXArray {
+        if let probe = ROIPackedVAEConvolution.current {
+            return probe.convolution(x, owner: self, causal: causal) {
+                referenceConvolution(x, causal: causal)
+            }
+        }
+        return referenceConvolution(x, causal: causal)
+    }
+
+    private func referenceConvolution(_ x: MLXArray, causal: Bool) -> MLXArray {
         let b = x.dim(0)
         let c = x.dim(1)
+        if #available(macOS 27.0, *), let op = PrunaTensorOpsConvolution.current,
+           !causal, spatialPaddingMode == .zeros, kernelSize == (3,3,3),
+           stride == (1,1,1), padding == (0,1,1), x.dim(0) == 1,
+           x.dim(1) == 1024, outChannels == 1024, x.dim(3) == 16, x.dim(4) == 16,
+           x.dtype == .bfloat16, weight.dtype == .bfloat16, let bias {
+            return try! op.call(x, weight: weight, bias: bias)
+        }
+        if let aligned = ROIAlignedVAEDecode.convolution(x, weight: weight, bias: bias,
+            kernel: kernelSize, stride: stride, padding: padding, mode: spatialPaddingMode, causal: causal) {
+            return aligned
+        }
         let (kt, kh, kw) = kernelSize
         let p = padding.1  // Spatial padding (symmetric)
 

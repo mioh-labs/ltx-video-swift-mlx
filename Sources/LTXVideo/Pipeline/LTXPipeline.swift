@@ -3183,7 +3183,7 @@ public actor LTXPipeline {
                 "No VAE encoder weights found in \(checkpoint.videoVAE.lastPathComponent)")
         }
 
-        let encoder = VideoEncoder()
+        let encoder = VideoEncoder(innerWidths: VideoEncoder.innerWidths(fromWeights: encoderWeights))
         try LTXWeightLoader.applyVAEEncoderWeights(encoderWeights, to: encoder)
         eval(encoder.parameters())
         Memory.clearCache()

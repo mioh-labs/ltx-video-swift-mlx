@@ -23,6 +23,46 @@ or re-litigated.
 
 # Decisions
 
+* [LTX Encoder Winograd TensorOps](decisions/ltx-encoder-winograd-tensorops-20261106.md) - exact synthetic latents/output, shared T+2 transform gives encoder3.92 ->2.93s and pipeline7.02 ->6.01s; optional pack with safe fallback
+
+* [VAE GPU preparation and implicit padding](decisions/vae-preparation-gpu-20261106.md) - further ~3–4% less pipeline time, same output as fast-Attention trial; encoder peak~2.4GB higher, optional pack
+
+* [v8 head48 fast Attention trial](decisions/dedicated-dit-head48-attention-20261106.md) - pad to64 with original scale; DiT1.55 ->0.56s, pipeline7.2s; final output drift~0.26%, separate optional pack
+
+* [Encoder norm and VAE residual GPU fusion](decisions/vae-elementwise-fusion-20261105.md) - exact synthetic outputs, additional ~4% less pipeline time; reverse-order installed-pack check and tests pass
+
+* [Pruna GPU input/weight packing](decisions/pruna-packed-gpu-20261105.md) - byte-identical synthetic121 output; another ~7% less pipeline time, verified optional encoder+Pruna pack
+
+* [LTX encoder GPU packing](decisions/ltx-encoder-packed-gpu-20261105.md) - exact synthetic outputs, ~21% less encoder time and ~17% less v8+Pruna pipeline time; optional pack installed
+
+* [v8 LTX encoder ANE, 121-frame causal streaming](decisions/v8-ltx-encoder-ane-20261105.md) - fixed121 graph falls to CPU; streaming reaches ANE placement but naive FP16 is inaccurate and slower; not deployed
+
+* [Pruna BF16 TensorOps trial](decisions/pruna-bf16-tensorops-trial-20261105.md) - early convolution faster in isolation, no demonstrated full-pipeline gain; not deployed
+
+* [Pruna Mac optimization trial](decisions/pruna-mac-optimization-trial-20261105.md) - aligned BF16 slower; FP16 small speed gain with large output drift; neither deployed
+
+* [Preserve restoration and source-surroundings colour](decisions/roi-preserve-restoration-and-surroundings-colour.md) - lower-noise masked refinement with unchanged shape guide and colour from original unmasked annulus; subjective quality remains unverified
+
+* [MXFP8 TensorOps tile sweep](decisions/roi-mxfp8-tensorops-tiles.md) - byte-identical 64x64 tiles reduce neutral 512-canvas denoise about20%; larger tiles and QKV batching compared
+
+* [ROI aligned bf16 VAE deployment](decisions/roi-aligned-bf16-vae-deployment.md) - decoder-only scoped arithmetic and four-frame matrix chunks, verified and installed in mioh packs
+
+* [MXFP8 real layers with separate LoRA](decisions/roi-mxfp8-layer-lora-pilot.md) - native Swift/Metal backend deployed; 48 layers resident, separate LoRA; neutral full-sampler 0.585→0.733fps; mapped GPU memory caveats and rollback documented
+
+* [Four new Apple memory trials](decisions/roi-apple-new-memory-trials.md) - output reuse is byte-identical but saves only ~19 MiB end to end; native attention retained, MXFP8/4 run in standalone Metal 4.1, AOT shows no steady-state RAM win
+
+* [Core AI packed Q4/Q8 Metal tiles](decisions/roi-coreai-quantized-metal-tiles.md) - full weight expansion avoided; warm single-Linear peak reduction ~173 MiB Q4 / ~44 MiB Q8, whole-model impact unmeasured
+
+* [1750 INT8 engine comparison](decisions/roi-1750-int8-engine-comparison.md) - actual four-layer Core AI asset versus reconstructed MLX Q8 and Core ML Q8/fp16; no large memory win established
+
+* [MLX quantized DiT memory pilot](decisions/roi-mlx-quantized-memory-pilot.md) - Q8/Q4 reduce one layer's retained weights 46%/71%; Q8 is closer numerically, full-server savings remain unmeasured
+
+* [ROI Refine memory-first policy](decisions/roi-memory-first-policy.md) - one native lane, eight-frame ring and 256 MiB MLX cache; INT8 physical-footprint comparisons depend strongly on compilation/cache state
+
+* [Full LTX block in Apple's ANE layout](decisions/roi-block-apple-ane-layout.md) - all nonconstant ops assigned to ANE with low observed GPU activity; still slower than current Core AI GPU
+
+* [DiT FFN ANE convolution probe](decisions/roi-ffn-ane-conv-layout.md) - channel partitions move anticipated placement from CPU to ANE; concurrent application load prevents isolated speed conclusions
+
 * [VAE ANE validation and optimization trials](decisions/roi-vae-ane-validation-and-optimization.md) - production MLX is ~5x faster in isolated decode; overlap and tested ANE optimizations do not justify deployment
 
 * [VAE decoder ANE layout workaround](decisions/roi-vae-ane-layout-workaround.md) - rank-4 normalization and pixel shuffle fix catastrophic decoder discrepancy; experimental fp16 offload candidate
@@ -48,6 +88,10 @@ or re-litigated.
 * [The LTX-2.5 prompt enhancer is a second Gemma, and the caller may supply it](decisions/prompt-enhancer-source.md) - encode-only bundled encoder forces a separate E2B-it; bf16 default (10.24 GB), 6-bit and a caller-supplied root opt-in
 * [A retake picks its stream with a modality](decisions/retake-modality-frozen-stream.md) - freezing is a σ = 0 timestep, not a strength of zero; .audioOnly re-muxes the source picture instead of decoding it
 * [Bumping mlx-swift to main was rejected](decisions/mlx-swift-main-bump-rejected-2026-09.md) - needed for the NAX split-K GEMM fix, but changes generation output ~20-28% on hardware that bug can't even reach; shipped a hardware-gated workaround instead
+
+* [ROI canvas ceilings and v6 constants](decisions/roi-large-canvas-constants-v6.md) - matching 768/1024 constants and native768 propagation; maximum is not a fixed canvas
+
+* [1024 ROI VAE NAX failure](decisions/roi-1024-vae-nax-splitk.md) - M5 bf16 split-K corruption at exact1024 decoder shapes, guarded f32 correction and content regression
 
 # Pitfalls
 
@@ -89,6 +133,12 @@ or re-litigated.
 * [The text connector goes NaN on M5/macOS 26.2+](pitfalls/nax-splitk-gemm-m5-black-video.md) - mlx#3797: the NAX split-K GEMM templates on the accumulator's hardcoded float32 dtype instead of the input's; worked around with a hardware-gated float32 cast rather than bumping mlx-swift, which changes output ~20-28% on unaffected hardware too
 
 # Investigations
+
+* [ROI postprocess block re-entry](investigations/roi-postprocess-block-reentry-20261029.md) - actual Swift color/stabilization functions can transfer reference block structure into clean synthetic output; actual-file attribution remains unproven
+
+* [Bounded function residency](investigations/roi-retained-functions-20261029.md) - warm server 14.6% faster at +1.26 GiB peak; retaining model handles instead is rejected
+
+* [Live ROI export streaming I/O](investigations/roi-live-streaming-io-20261029.md) - steady30-frame calls take~56s; zero swap traffic over90s, model-resource reloads and mainly internal SSD I/O
 
 * [The enhancer's residual defects are the reference's](investigations/enhancer-residual-defects-2026-08.md) - measured against the Space's own inference across four prompts
 * [What LTX-2.5 actually changes (August 2026)](investigations/ltx-2.5-checkpoint-diff-2026-08.md) - tensor-level diff against 2.3: the DiT moves by two flags, the VAEs and upscaler are unchanged, the cost is the Gemma 4 encoder

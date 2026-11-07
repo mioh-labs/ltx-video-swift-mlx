@@ -74,6 +74,20 @@ taps 0.001035. Neither variant is suitable as a speed improvement.
 The full decoder's `FastPrediction` + `Infrequent` reshape hints gave
 6.9675 s vs default 6.9559 s. Output hashes matched. No useful gain.
 
+Follow-up: batch-one Conv2d with temporal frames stacked vertically and a
+separate spatial halo per frame took 83.12 ms vs native 57.46 ms (two warm-ups,
+five measurements). Relative L2 vs the native ANE prefix was 0.000996.
+PyTorch padding/receptive-field tests pass, including the stacked variant.
+This verifies boundary arithmetic, not IOSurface transfers or individual
+hardware operation timings; the slowdown's transfer cause is unproven.
+
+Returning the final convolution as 48 x 33 x 128 x 128 packed fp16 values,
+then performing the exact 4x spatial unpatchify and float32 conversion on CPU,
+took 6.9714 s vs 6.9605 s for the original complete ANE decoder. CPU layout
+cost ~13–14 ms; reconstructed output was bit-identical. Thus removing this
+tail does not address the observed decoder bottleneck. Report:
+`/path/to/storage/mioh-vae-ane-packed-output-trial/report.json`.
+
 ## Decision
 
 Keep the existing MLX VAE in production. Keep the opt-in ANE decoder and
