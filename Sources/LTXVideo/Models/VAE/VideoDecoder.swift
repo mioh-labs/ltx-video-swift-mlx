@@ -47,7 +47,7 @@ class VAEResBlock3d: Module {
         h = vaePixelNorm(h)
         h = ROIAlignedVAEDecode.silu(h)
         if ROIPackedVAEConvolution.fuseResidual, let op = ROIPackedVAEConvolution.current,
-           op.backend == "packed", op.causalMode == causal {
+           ["packed", "winograd"].contains(op.backend), op.causalMode == causal {
             return op.withResidual(residual) { conv2(h, causal: causal) }
         }
         h = conv2(h, causal: causal)
@@ -275,9 +275,20 @@ class VideoDecoder: Module {
         LTXDebug.log("Dumped vae_\(name): \(toSave.shape)")
     }
 
+    /// LTX_DECODER_CONV_GPU=packed|winograd: the encoder's and the Pruna decoder's convolution route for this
+    /// decoder's 3x3x3 convolutions (bf16, not causal). Replaces the aligned patch-matrix convolutions there.
+    private lazy var packedGPU: ROIPackedVAEConvolution? = {
+        guard let backend = ProcessInfo.processInfo.environment["LTX_DECODER_CONV_GPU"],
+              ["packed", "winograd"].contains(backend), !causal else { return nil }
+        return ROIPackedVAEConvolution(backend: backend, profile: false, causal: false)
+    }()
+
     func callAsFunction(_ sample: MLXArray) -> MLXArray {
         ROIAlignedVAEDecode.$active.withValue(roiAlignedDecode && sample.dtype == .bfloat16 && !causal) {
-            decode(sample)
+            if sample.dtype == .bfloat16, ROIPackedVAEConvolution.current == nil, let packedGPU {
+                return ROIPackedVAEConvolution.$current.withValue(packedGPU) { decode(sample) }
+            }
+            return decode(sample)
         }
     }
 
