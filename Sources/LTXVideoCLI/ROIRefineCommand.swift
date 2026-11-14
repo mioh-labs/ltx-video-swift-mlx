@@ -272,6 +272,9 @@ struct ROIRefineSceneRequest: Decodable {
     let structureGuide: String?
     let preserveRestoration: Bool?
     let maximumNoiseSigma: Float?
+    /// the scene's first frame in the whole video (frames from its start): the generation noise follows the video's
+    /// time, so clips that overlap in the video start from the same noise there. Absent: the scene draws its own noise.
+    let noiseOffset: Int?
 }
 
 struct ROIRefineServer: AsyncParsableCommand {
@@ -316,7 +319,8 @@ struct ROIRefineServer: AsyncParsableCommand {
                     outputSide: request.outputSide ?? ROIRefineSession.outputSide,
                     maximumWindowSide: request.maximumWindowSide ?? 512, seed: request.seed ?? 42,
                     steps: request.steps, structureGuide: guide,
-                    preserveRestoration: request.preserveRestoration ?? false, maximumNoiseSigma: request.maximumNoiseSigma ?? 0.5)
+                    preserveRestoration: request.preserveRestoration ?? false, maximumNoiseSigma: request.maximumNoiseSigma ?? 0.5,
+                    noiseOffsetFrames: request.noiseOffset)
                 try output.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: request.output)) }
                 let timing = session.lastSceneTiming
                 session.releaseCache()

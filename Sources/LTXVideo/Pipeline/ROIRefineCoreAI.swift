@@ -34,6 +34,19 @@ func roiTemporalNoise(
     return MLX.concatenated([correlated, independent[target ..< 2 * target]], axis: 0)
 }
 
+/// The generation noise of latent frames `first ..< first + count` of a whole video, (count * plane, 128).
+///
+/// Every latent frame has its own random key, made from the seed and the frame's index in the video, so the noise does
+/// not depend on which clip or window the frame is drawn in: two clips that share video time start from the same noise
+/// there, and their pictures agree more where the clips are cross-faded.
+func roiTimelineNoise(seed: UInt64, first: Int, count: Int, plane: Int) -> MLXArray {
+    let frames = (first ..< first + count).map { index -> MLXArray in
+        let key = MLXRandom.key(seed &* 0x9E37_79B9_7F4A_7C15 &+ UInt64(index))
+        return MLXRandom.normal([plane, 128], key: key)
+    }
+    return MLX.concatenated(frames, axis: 0)
+}
+
 /// Classifier-free and spatio-temporal guidance for the ROI refine, as the ltx-trainer validation sampler uses them
 /// (MultiModalGuider: cfg 3, stg 1 on every block, rescale 0.7 there). Off by default (cfg 1, stg 0, rescale 0):
 /// CFG doubles the DiT work per step and needs constants with context_negative, STG adds another pass and needs
@@ -998,6 +1011,18 @@ extension LTXPipeline {
         }
         let tokens = clean.dim(0)
         let draw2d = draw.reshaped([tokens, 1])
+        // Control maps (map-injection packs): added to the tokens being generated only, as the trainer adds them to
+        // the tokens with a non-zero timestep; kept and reference tokens get nothing.
+        var injection: MLXArray? = nil
+        if let pending = ROIMapInjectionHandOff.take() {
+            guard pending.shape == source.shape else {
+                throw LTXError.invalidConfiguration("map injection does not match the window: \(pending.shape) vs \(source.shape)")
+            }
+            var full = MLX.concatenated([patchify(pending).asType(.float32)[0], MLXArray.zeros([target, sourceTokens.dim(1)])], axis: 0)
+            if let subset { full = full[MLXArray(subset)] }
+            injection = MLX.where(draw2d, full, MLXArray(Float(0)))
+            MLX.eval(injection!)
+        }
         let rowSelect = MLX.stacked([draw, .!draw], axis: 1).asType(.float32)    // row 0 = sigma, row 1 = 0
         let latent = MLX.where(draw2d, MLXArray(sigmas[0]) * noise + MLXArray(1 - sigmas[0]) * clean, clean)
         MLX.eval(latent, rowSelect)
@@ -1007,7 +1032,7 @@ extension LTXPipeline {
         ])
         return ROIDenoiseWindow(
             shape: shape, sourceTokens: sourceTokens, clean: clean, draw2d: draw2d, rowSelect: rowSelect,
-            subset: subset, rope: rope, latent: latent)
+            subset: subset, rope: rope, latent: latent, injection: injection)
     }
 
     /// One Euler step (`step` of the constants' schedule) of `window`, with CFG / STG when `ROIRefineGuidance` asks.
@@ -1023,7 +1048,7 @@ extension LTXPipeline {
         var latent = window.latent
         let guidance = ROIRefineGuidance.current
         do {
-            let x = MLX.matmul(latent, patchWeight.transposed()) + patchBias
+            let x = MLX.matmul(window.injection.map { latent + $0 } ?? latent, patchWeight.transposed()) + patchBias
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             // the guided passes send the same inputs several times: each pass gets its own copy

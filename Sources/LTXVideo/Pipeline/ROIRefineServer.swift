@@ -137,6 +137,11 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// slice it for every window, so overlap and fresh tokens never restart the
     /// texture seed at a 33-frame boundary.
     private let sceneNoiseTimeline: Bool
+    /// The scene's first latent frame in the whole video's timeline (set by `refineScene` when the request names where
+    /// the scene starts); nil draws every scene from its own noise, as before.
+    private var sceneNoiseBaseLatent: Int?
+    /// LTX_ROI_NOISE_TIMELINE=0 ignores the scene's position in the video.
+    private static let noiseTimelineEnabled = ProcessInfo.processInfo.environment["LTX_ROI_NOISE_TIMELINE"] != "0"
     /// VAE compute type (nil: float32).
     private let vaeType: DType?
     /// Opt-in public Core ML ANE decoder; GPU DiT stays unchanged.
@@ -156,6 +161,35 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// the structure guide inside it, and every token of a window with mosaic is drawn (no mask condition), as the
     /// unmasked v5 LoRA was trained.
     private let compositeReference: Bool
+    /// Packs with "reference": "mosaic": the appended reference is the original mosaic crop itself (no guide, no
+    /// BasicVSR++), as the mosaic-only LoRA was trained; every token of a window with mosaic is drawn.
+    private let mosaicReference: Bool
+    /// Packs with "mapInjection" {"edgeNet": file, "injector": file}: edge and detail maps predicted from the mosaic
+    /// and the BasicVSR++ crop are added to the drawn tokens (`ROIMapInjection`). Needs the structure guide input.
+    private let mapInjection: ROIMapInjection?
+    /// The current scene's map videos [edge, detail], (frames, H, W, 3) in -1...1 at the canvas.
+    private var sceneMaps: [MLXArray]?
+
+    /// The injection latent (1, 128, F, H, W) of the clip `clip` cuts from a scene map video, nil without maps.
+    private func injectionLatent(_ clip: (MLXArray) -> MLXArray) async throws -> MLXArray? {
+        guard let mapInjection, let sceneMaps else { return nil }
+        var latents: [MLXArray] = []
+        for map in sceneMaps {
+            let frames = clip(map)
+            let latent = try await pipeline.encodeVideoLatents(frames: vaeType.map { frames.asType($0) } ?? frames)
+                .asType(.float32)
+            MLX.eval(latent)
+            latents.append(latent)
+        }
+        let result = mapInjection.injection(edge: latents[0], detail: latents[1])
+        MLX.eval(result)
+        return result
+    }
+
+    /// Gives the next prepared window its injection term (a disconnected copy, like the window reference).
+    private static func handOver(_ latent: MLXArray?) {
+        ROIMapInjectionHandOff.pending = latent.map { MLXArray($0.asArray(Float.self), $0.shape) }
+    }
 
     public init(pack: URL) async throws {
         self.pack = pack
@@ -164,6 +198,18 @@ public final class ROIRefineSession: @unchecked Sendable {
             with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
         promptEmbeddingSHA256 = manifest["promptEmbeddingSHA256"] as? String
         compositeReference = manifest["reference"] as? String == "composite"
+        mosaicReference = manifest["reference"] as? String == "mosaic"
+        if let injection = manifest["mapInjection"] as? [String: Any] {
+            guard let edgeNet = injection["edgeNet"] as? String, let injector = injection["injector"] as? String else {
+                throw LTXError.invalidConfiguration("mapInjection needs edgeNet and injector file names")
+            }
+            mapInjection = try ROIMapInjection(
+                edgeNet: pack.appendingPathComponent(edgeNet), injector: pack.appendingPathComponent(injector),
+                neighbour: injection["neighbour"] as? Int ?? 3)
+            FileHandle.standardError.write(Data("roi-refine: map injection enabled (edge + detail maps)\n".utf8))
+        } else {
+            mapInjection = nil
+        }
         if manifest["inputMode"] as? String == "structure-guide",
            promptEmbeddingSHA256?.count != 64 {
             throw LTXError.invalidConfiguration(
@@ -316,11 +362,13 @@ public final class ROIRefineSession: @unchecked Sendable {
         restored: [Float16], masks: [Float], frames: Int, fps: Double, aspect: Double = 1, cropSide: Int = 512,
         outputSide: Int = 512, maximumWindowSide: Int = 512, seed: UInt64 = 42,
         steps: Int? = nil, structureGuide: [Float16]? = nil,
-        preserveRestoration: Bool = false, maximumNoiseSigma: Float = 0.5
+        preserveRestoration: Bool = false, maximumNoiseSigma: Float = 0.5, noiseOffsetFrames: Int? = nil
     ) async throws -> [Float16] {
         let previousMode = preserveRestorationActive
         preserveRestorationActive = preserveRestoration
         defer { preserveRestorationActive = previousMode }
+        sceneNoiseBaseLatent = Self.noiseTimelineEnabled ? noiseOffsetFrames.map { max(0, $0) / 8 } : nil
+        defer { sceneNoiseBaseLatent = nil }
         let totalStart = Date()
         let prepareStart = totalStart
         if dumpDirectory != nil { dumpScene += 1 }
@@ -371,6 +419,34 @@ public final class ROIRefineSession: @unchecked Sendable {
             let canvasRegion = MLX.repeated(MLX.repeated(
                 MLXArray(region, [frames, maskHeight, maskWidth, 1]), count: 2, axis: 1), count: 2, axis: 2)
             reference = MLX.where(canvasRegion .> 0.5, guide, video)
+        }
+        // the mosaic-only reference is the original crop at the canvas, which `video` still is here
+        if mosaicReference { reference = video }
+        // Map injection: the maps are predicted from the mosaic canvas (`video` still is it here) and the unfiltered
+        // BasicVSR++ crop, as scripts/training/edge_completion_maps.py made them for training.
+        sceneMaps = nil
+        defer { sceneMaps = nil }
+        if let mapInjection {
+            guard let guide = structureGuide else {
+                throw LTXError.invalidConfiguration("map-injection pack needs the BasicVSR++ crop (structure guide input)")
+            }
+            let restoration = shape.toCanvas(
+                MLXArray(guide, [frames, 3, guideSide!, guideSide!]).asType(.float32),
+                canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
+            ).transposed(0, 2, 3, 1) * 2 - 1
+            let mapStart = Date()
+            let maps = mapInjection.maps(mosaic: video, restoration: restoration)
+            MLX.eval(maps)
+            sceneMaps = maps
+            FileHandle.standardError.write(Data(String(
+                format: "ROI Refine: maps %.2fs edge_mean=%.3f detail_mean=%.3f\n", Date().timeIntervalSince(mapStart),
+                ((maps[0] + 1) / 2).mean().item(Float.self), ((maps[1] + 1) / 2).mean().item(Float.self)).utf8))
+            if let dumpDirectory {
+                let scene = dumpDirectory.appendingPathComponent(String(format: "scene-%03d", dumpScene))
+                try FileManager.default.createDirectory(at: scene, withIntermediateDirectories: true)
+                try Self.dumpFrames((maps[0] + 1) / 2, to: scene.appendingPathComponent("edge-map.rgb"))
+                try Self.dumpFrames((maps[1] + 1) / 2, to: scene.appendingPathComponent("detail-map.rgb"))
+            }
         }
         // Build the training-compatible reference above from the original mosaic
         // and low-passed shape guide. Only the target initialization changes:
@@ -437,6 +513,13 @@ public final class ROIRefineSession: @unchecked Sendable {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: url)
     }
 
+    /// The noise of one window drawn at latent frame `slot` of the scene, from the video's noise timeline (nil: the scene
+    /// has no position, so the window draws its own noise).
+    private func windowNoise(seed: UInt64, slot: Int, count: Int, plane: Int) -> ROIRefineInitialNoise? {
+        guard let base = sceneNoiseBaseLatent else { return nil }
+        return ROIRefineInitialNoise(array: roiTimelineNoise(seed: seed, first: base + slot, count: count, plane: plane))
+    }
+
     /// The side of `frames` square planes of `channels` channels held in `count` values, or nil.
     static func squareSide(_ count: Int, frames: Int, channels: Int) -> Int? {
         guard frames > 0, count > 0, count % (frames * channels) == 0 else { return nil }
@@ -482,7 +565,11 @@ public final class ROIRefineSession: @unchecked Sendable {
                 let refined = try await refineWindow(
                     clip: clip.transposed(3, 0, 1, 2)[.newAxis],
                     reference: reference.map { Self.windowClip($0, start: start, real: real) },
-                    tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start))
+                    injection: try await injectionLatent { Self.windowClip($0, start: start, real: real) },
+                    tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start),
+                    initialNoise: windowNoise(
+                        seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
+                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)))
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -570,7 +657,11 @@ public final class ROIRefineSession: @unchecked Sendable {
                 let refined = try await refineWindow(
                     clip: clip.transposed(3, 0, 1, 2)[.newAxis],
                     reference: reference.map { Self.windowClip($0, start: start, real: real) },
-                    tokenMask: tokens, constants: constants, seed: seed)
+                    injection: try await injectionLatent { Self.windowClip($0, start: start, real: real) },
+                    tokenMask: tokens, constants: constants, seed: seed,
+                    initialNoise: windowNoise(
+                        seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
+                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)))
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -620,7 +711,12 @@ public final class ROIRefineSession: @unchecked Sendable {
             ? aneDecoder.map { ROIRefineANEDecodeStream(decoder: $0, totalLatents: totalLatents) } : nil
         defer { aneStream?.cancel() }
         let temporalNoise: MLXArray?
-        if sceneNoiseTimeline {
+        if let base = sceneNoiseBaseLatent {
+            let plane = latentHeight * latentWidth
+            temporalNoise = roiTimelineNoise(seed: seed, first: base, count: totalLatents, plane: plane)
+                .reshaped([totalLatents, plane, 128])
+            MLX.eval(temporalNoise!)
+        } else if sceneNoiseTimeline {
             let plane = latentHeight * latentWidth
             let target = totalLatents * plane
             let correlation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
@@ -661,6 +757,11 @@ public final class ROIRefineSession: @unchecked Sendable {
         } else {
             referenceScene = nil
         }
+        let injectionScene = try await injectionLatent { map in
+            (paddedFrames == frames ? map : MLX.concatenated([
+                map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
+            ])).transposed(3, 0, 1, 2)[.newAxis]
+        }
         timing.encode = Date().timeIntervalSince(encodeStart)
 
         for (number, (start, length)) in plan.enumerated() {
@@ -699,6 +800,9 @@ public final class ROIRefineSession: @unchecked Sendable {
                             windowLatents * latentHeight * latentWidth, 128,
                         ]))
                 }
+                Self.handOver(injectionScene.map {
+                    $0[0..., 0..., latentStart ..< latentStart + windowLatents, 0..., 0...]
+                })
                 if let referenceScene {
                     // a disconnected copy (one latent window, ~0.6 MB): the scene array stays in use by later
                     // windows, so a slice of it cannot be sent to the pipeline
@@ -811,13 +915,26 @@ public final class ROIRefineSession: @unchecked Sendable {
         let sourceScene = try await encodeScene(video)
         var referenceScene: MLXArray? = nil
         if let reference { referenceScene = try await encodeScene(reference) }
+        let injectionScene = try await injectionLatent { map in
+            (paddedFrames == frames ? map : MLX.concatenated([
+                map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
+            ])).transposed(3, 0, 1, 2)[.newAxis]
+        }
         timing.encode = Date().timeIntervalSince(encodeStart)
+        roiLogMemory("scene encode (averaged windows)")
 
         let correlation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
             .flatMap(Float.init) ?? 0
-        MLXRandom.seed(seed)
+        let independentScene: MLXArray
+        if let base = sceneNoiseBaseLatent {
+            let timeline = roiTimelineNoise(seed: seed, first: base, count: totalLatents, plane: plane)
+            independentScene = MLX.concatenated([timeline, timeline])
+        } else {
+            MLXRandom.seed(seed)
+            independentScene = MLXRandom.normal([2 * totalLatents * plane, 128])
+        }
         let sceneNoise = roiTemporalNoise(
-            MLXRandom.normal([2 * totalLatents * plane, 128]), frames: totalLatents,
+            independentScene, frames: totalLatents,
             height: latentHeight, width: latentWidth, correlation: correlation
         )[0 ..< totalLatents * plane].reshaped([totalLatents, plane, 128])
         MLX.eval(sceneNoise)
@@ -841,6 +958,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             let source = sourceScene[0..., 0..., slot ..< slot + windowLatents, 0..., 0...]
             let windowSource = MLXArray(source.asArray(Float.self), source.shape)
             let noise = ROIRefineInitialNoise(array: sceneNoise[slot ..< slot + windowLatents].reshaped([target, 128]))
+            Self.handOver(injectionScene.map { $0[0..., 0..., slot ..< slot + windowLatents, 0..., 0...] })
             if let referenceScene {
                 let slice = referenceScene[0..., 0..., slot ..< slot + windowLatents, 0..., 0...]
                 let windowReference = MLXArray(slice.asArray(Float.self), slice.shape)
@@ -894,6 +1012,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             }
         }
         timing.denoise = Date().timeIntervalSince(denoiseStart)
+        roiLogMemory("denoise (averaged windows)")
 
         // drawn slots take the average; the rest keep the source scene
         let sceneShape = VideoLatentShape.fromPixelDimensions(
@@ -908,6 +1027,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)[0 ..< frames]
         MLX.eval(decoded)
         timing.decode = Date().timeIntervalSince(decodeStart)
+        roiLogMemory("scene decode (averaged windows)")
         timing.compose = max(0, Date().timeIntervalSince(operationStart)
             - timing.encode - timing.denoise - timing.decode)
         return ROIRefineWindowsResult(frames: decoded, timing: timing)
@@ -936,7 +1056,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     ) -> [Float] {
         let tokens = Self.tokenMask(masks: masks, height: height, width: width, frames: frames,
                                     windowFrames: windowFrames)
-        return compositeReference && !preserveRestorationActive && tokens.contains(where: { $0 > 0.5 })
+        return (compositeReference || mosaicReference) && !preserveRestorationActive && tokens.contains(where: { $0 > 0.5 })
             ? [Float](repeating: 1, count: tokens.count) : tokens
     }
 
@@ -1031,7 +1151,8 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// One 33-frame window: clip (1, 3, 33, side, side) in -1...1 -> frames (33, side, side, 3) in 0...1.
     /// `reference` (same layout): the appended reference when it differs from the clip (the structure guide).
     private func refineWindow(
-        clip: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], constants: ROIRefineConstants, seed: UInt64
+        clip: MLXArray, reference: MLXArray? = nil, injection: MLXArray? = nil, tokenMask: [Float],
+        constants: ROIRefineConstants, seed: UInt64, initialNoise: ROIRefineInitialNoise? = nil
     ) async throws -> ROIRefineWindowResult {
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
@@ -1056,6 +1177,7 @@ public final class ROIRefineSession: @unchecked Sendable {
                 "stg": Double(guidance.stg), "rescale": Double(guidance.rescale), "constants": constants.path,
                 "frames": clip.dim(2), "height": clip.dim(3), "width": clip.dim(4),
                 "compositeReference": compositeReference,
+                "mosaicReference": mosaicReference,
             ], options: [.sortedKeys]).write(to: parity.appendingPathComponent("meta.json"))
         }
         let source: MLXArray
@@ -1077,9 +1199,10 @@ public final class ROIRefineSession: @unchecked Sendable {
         let latent: MLXArray
         let denoiseStart = Date()
         do {   // the encoded source is released before the decode
+            Self.handOver(injection)
             latent = try await pipeline.denoiseROI(
                 source: source, reference: referenceLatent, tokenMask: tokenMask, shape: shape,
-                constants: constants, dit: dit, seed: seed)
+                constants: constants, dit: dit, seed: seed, initialTargetNoise: initialNoise)
             MLX.eval(latent)
         }
         let denoise = Date().timeIntervalSince(denoiseStart)
@@ -1258,4 +1381,13 @@ enum ROIStructureGuide {
         }
         return out
     }
+}
+
+/// Opt-in (LTX_ROI_MEMORY_LOG=1): the GPU memory MLX held at a stage of a scene, to find what limits the scene length.
+func roiLogMemory(_ stage: String) {
+    guard ProcessInfo.processInfo.environment["LTX_ROI_MEMORY_LOG"] == "1" else { return }
+    let gib = { (bytes: Int) in Double(bytes) / 1_073_741_824 }
+    FileHandle.standardError.write(Data(String(
+        format: "ROI Refine: memory after %@: peak %.1f GiB, active %.1f GiB, cache %.1f GiB\n", stage,
+        gib(Memory.peakMemory), gib(Memory.activeMemory), gib(Memory.cacheMemory)).utf8))
 }
