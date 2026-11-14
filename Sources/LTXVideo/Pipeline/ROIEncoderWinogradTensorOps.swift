@@ -35,11 +35,11 @@ final class ROIEncoderWinogradTensorOps {
         }
         return bytes
     }
-    func call(_ x:MLXArray,owner:Conv3dFull)throws->MLXArray {
+    func call(_ x:MLXArray,owner:Conv3dFull,causal:Bool=true)throws->MLXArray {
         let c=x.dim(1),t=x.dim(2),h=x.dim(3),w=x.dim(4),o=owner.outChannels
         let nh=(h+5)/6,nw=(w+5)/6,frameTiles=nh*nw,tiles=t*frameTiles
         let inputTiles=(t+2)*frameTiles,hp=nh*6+2,wp=nw*6+2,key=ObjectIdentifier(owner)
-        let input=ROIVAEPaddingKernel.apply(x,causal:true,spatialPadding:true,winogradAlignment:true)
+        let input=ROIVAEPaddingKernel.apply(x,causal:causal,spatialPadding:true,winogradAlignment:true)
         let packed:MLXArray
         if let hit=sources[key]{packed=hit.1}
         else {packed=owner.weight.transposed(2,0,3,4,1).contiguous();eval(packed);sources[key]=(owner.weight,packed)}
@@ -57,7 +57,8 @@ final class ROIEncoderWinogradTensorOps {
         let inputP=params(t:t+2,c:c,o:o,h:h,w:w,hp:hp,wp:wp)
         let command=queue.makeCommandBuffer()!,e=command.makeComputeCommandEncoder()!
         // Adjacent temporal taps share almost every input plane. Transform the
-        // complete causal T+2 halo once, then select shifted tile rows in GEMM.
+        // complete T+2 halo (causal: first frame twice in front; otherwise both
+        // end frames replicated) once, then select shifted tile rows in GEMM.
         e.setComputePipelineState(inp);e.setBuffer(ib,offset:0,index:0);e.setBuffer(ix,offset:0,index:1)
         inputP.withUnsafeBytes{e.setBytes($0.baseAddress!,length:$0.count,index:2)}
         e.dispatchThreadgroups(MTLSize(width:nw,height:nh,depth:t+2),threadsPerThreadgroup:MTLSize(width:32,height:2,depth:2));e.memoryBarrier(scope:.buffers)

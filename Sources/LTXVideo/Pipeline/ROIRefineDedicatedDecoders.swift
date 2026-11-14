@@ -82,12 +82,18 @@ final class PrunaVideoDecoder: Module {
             let op: ROIPackedVAEConvolution
             if let cached = packedGPU { op = cached }
             else {
-                op = ROIPackedVAEConvolution(backend: "packed", profile: false, causal: false)
+                // LTX_PRUNA_CONV_GPU=winograd shares the encoder's Winograd TensorOps libraries.
+                let backend = environment["LTX_PRUNA_CONV_GPU"] == "winograd" ? "winograd" : "packed"
+                op = ROIPackedVAEConvolution(backend: backend, profile: false, causal: false)
                 packedGPU = op
             }
-            return ROIPackedVAEConvolution.$current.withValue(op) { framesUsingOptions(latent: latent) }
+            return frames(latent: latent, convolution: op)
         }
         return framesUsingOptions(latent: latent)
+    }
+
+    func frames(latent: MLXArray, convolution: ROIPackedVAEConvolution) -> MLXArray {
+        ROIPackedVAEConvolution.$current.withValue(convolution) { framesUsingOptions(latent: latent) }
     }
 
     private func framesUsingOptions(latent: MLXArray) -> MLXArray {

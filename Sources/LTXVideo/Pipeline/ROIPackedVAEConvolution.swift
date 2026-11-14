@@ -10,6 +10,8 @@ final class ROIPackedVAEConvolution: @unchecked Sendable {
     }
     static let implicitEncoderPadding = ProcessInfo.processInfo.environment["LTX_ENCODER_IMPLICIT_PADDING_GPU"] == "1"
     static let encoderChunkFrames = max(0,min(121,Int(ProcessInfo.processInfo.environment["LTX_ENCODER_CHUNK_GPU"] ?? "0") ?? 0))
+    /// Convolutions whose in+out channels fall below this stay on the MLX route.
+    static let winogradMinimumChannels = Int(ProcessInfo.processInfo.environment["LTX_VAE_WINOGRAD_MIN_CHANNELS"] ?? "") ?? 256
     static let fuseResidual = ProcessInfo.processInfo.environment["LTX_VAE_RESIDUAL_GPU"] == "1"
     private var residual: MLXArray?
     private static let biasResidual: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile {
@@ -45,8 +47,8 @@ final class ROIPackedVAEConvolution: @unchecked Sendable {
             && owner.padding == (0, 1, 1) && x.dtype == .bfloat16
             && owner.weight.dtype == .bfloat16 && x.dim(0) == 1
         let y: MLXArray
-        if #available(macOS 27.0,*),supported,backend == "winograd",causal,
-           x.dim(1)%32==0,owner.outChannels%32==0,x.dim(1)+owner.outChannels>=256,
+        if #available(macOS 27.0,*),supported,backend == "winograd",
+           x.dim(1)%32==0,owner.outChannels%32==0,x.dim(1)+owner.outChannels>=Self.winogradMinimumChannels,
            x.dim(2)*x.dim(3)*x.dim(4)>=4096,
            let path=ProcessInfo.processInfo.environment["LTX_ENCODER_TENSOROPS_LIBRARY"],
            let native=ProcessInfo.processInfo.environment["LTX_ENCODER_NATIVE_LIBRARY"] {
@@ -57,7 +59,7 @@ final class ROIPackedVAEConvolution: @unchecked Sendable {
                     op=try ROIEncoderWinogradTensorOps(path:path,native:native)
                     winogradOps=op
                 }
-                y=finish(try op.call(x,owner:owner),owner:owner)
+                y=finish(try op.call(x,owner:owner,causal:causal),owner:owner)
             } catch {
                 // An optional acceleration library must never make the encoder unusable.
                 // Fall back to the byte-compatible MLX implementation for this call.
