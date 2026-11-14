@@ -98,6 +98,11 @@ struct ROIDenoiseWindow: @unchecked Sendable {
     let rope: (cosine: NDArray, sine: NDArray)?
     /// (tokens, 128): the target tokens followed by the reference tokens
     var latent: MLXArray
+    /// (tokens, 128) added to the DiT's input at every step: the control maps on the drawn tokens, zero elsewhere
+    /// (`ROIMapInjection`); nil for packs without map injection.
+    var injection: MLXArray? = nil
+    /// Set by `denoiseROI` (sequential windows only) when LTX_ROI_REFERENCE_CACHE=1 asks for the reference-token cache.
+    var referenceCacheKey: Int? = nil
 }
 
 /// The 12 four-block Core AI groups written by scripts/apple/export_ltx23_dit_block_coreai.py (LoRA baked in,
@@ -142,7 +147,8 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     private let nativeMXFP8: ROIRefineMXFP8?
     private func runNativeMX(x: MLXArray, modulation: MLXArray, rowSelect: MLXArray,
                              promptModulation: MLXArray, rope: (cosine: NDArray, sine: NDArray)?,
-                             negative: Bool = false, paired: Bool = false, skip: Bool = false) throws -> (MLXArray, MLXArray?)? {
+                             negative: Bool = false, paired: Bool = false, skip: Bool = false,
+                             referenceCache: ROIRefineMXFP8.ReferenceCache? = nil) throws -> (MLXArray, MLXArray?)? {
         guard let nativeMXFP8 else { return nil }
         guard let context = negative ? negativeContext : constant["context"],
               let cosine = rope?.cosine ?? constant["rope_cosine"],
@@ -152,8 +158,9 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         return try nativeMXFP8.run(x: x, modulation: modulation, rowSelect: rowSelect,
             promptModulation: promptModulation, context: Self.mlx(context, shape: context.shape),
             cosine: Self.mlx(cosine, shape: cosine.shape), sine: Self.mlx(sine, shape: sine.shape),
-            stgBlocks: Self.stgBlocks, paired: paired, skip: skip)
+            stgBlocks: Self.stgBlocks, paired: paired, skip: skip, referenceCache: referenceCache)
     }
+    func releaseReferenceCache() { nativeMXFP8?.releaseReferenceCache() }
     private static let profileGroups = ProcessInfo.processInfo.environment["LTX_ROI_PROFILE_GROUPS"] == "1"
     private struct Group {
         let function: InferenceFunction?
@@ -361,7 +368,8 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// `negative` runs the blocks on the negative prompt's context (CFG); `skipSelfAttention` the STG pass.
     func callAsFunction(
         x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
-        rope: (cosine: NDArray, sine: NDArray)? = nil, negative: Bool = false, skipSelfAttention: Bool = false
+        rope: (cosine: NDArray, sine: NDArray)? = nil, negative: Bool = false, skipSelfAttention: Bool = false,
+        referenceCache: ROIRefineMXFP8.ReferenceCache? = nil
     ) async throws -> MLXArray {
         guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
         if negative, negativeContext == nil {
@@ -389,7 +397,7 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                                               shape: promptModulation.shape)
         if negative { shared["context"] = negativeContext }
         matchRetainedShape(x, shared: shared)
-        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, negative: negative, skip: skipSelfAttention) { return result.0 }
+        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, negative: negative, skip: skipSelfAttention, referenceCache: referenceCache) { return result.0 }
         let hidden = try await runGroups(groups.indices, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
                                          shared: shared, step: step, skipSelfAttention: skipSelfAttention)
         shared.removeAll()
@@ -879,6 +887,9 @@ extension LTXPipeline {
         var window = try prepareROIDenoise(
             source: source, reference: reference, tokenMask: tokenMask, shape: shape, constants: constants,
             seed: seed, initialTargetNoise: initialTargetNoise)
+        if ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_CACHE"] == "1" {
+            window.referenceCacheKey = Int.random(in: 1 ..< Int.max)
+        }
         for step in 0 ..< (constants.sigmas.count - 1) {
             window = try await roiDenoiseStep(window, step: step, constants: constants, dit: dit)
         }
@@ -1024,12 +1035,16 @@ extension LTXPipeline {
                 let normalized = (hidden - mean) * MLX.rsqrt(variance + 1e-6)
                 return MLX.matmul(normalized * (1 + scale) + shift, outWeight.transposed()) + outBias
             }
+            // reference-token cache: only for the single conditional pass of a guidance-distilled model
+            let referenceCache: ROIRefineMXFP8.ReferenceCache? = window.referenceCacheKey.flatMap { key in
+                guidance.cfg == 1 && guidance.stg == 0 ? (step == 0 ? .store(key) : .use(key)) : nil
+            }
             func velocity(negative: Bool = false) async throws -> MLXArray {
                 head(try await dit(
                     x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
                     rowSelect: MLXArray(rowValues, rowShape),
                     promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step],
-                    rope: rope, negative: negative))
+                    rope: rope, negative: negative, referenceCache: negative ? nil : referenceCache))
             }
             let sigma = sigmas[step], next = sigmas[step + 1]
             // with STG the conditional and perturbed passes share every group before the first STG block
@@ -1081,6 +1096,7 @@ extension LTXPipeline {
             trace["latent_out"] = latent
             ROIParityTrace.save(String(format: "step-%02d", step), trace)
         }
+        if window.referenceCacheKey != nil, step == sigmas.count - 2 { dit.releaseReferenceCache() }
         var next = window
         next.latent = latent
         return next

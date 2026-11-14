@@ -219,14 +219,32 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         return out.asType(x.dtype)
     }
 
+    /// Reference-token cache (opt-in, LTX_ROI_REFERENCE_CACHE=1): the appended reference tokens are the second half
+    /// of the rows and always clean. `store` runs every row and keeps the reference half's self-attention keys and
+    /// values per layer; `use` then runs only the target half and attends over its own keys plus the stored ones.
+    /// The reference rows' hidden states are not recomputed, so they keep the step-0 view of the target (approximate).
+    enum ReferenceCache {
+        case store(Int)
+        case use(Int)
+    }
+    private var referenceKV: [(k: MLXArray, v: MLXArray)?] = Array(repeating: nil, count: 48)
+    private var referenceKVKey: Int?
+    private var referenceKVRows = 0
+    func releaseReferenceCache() {
+        referenceKV = Array(repeating: nil, count: 48)
+        referenceKVKey = nil
+        referenceKVRows = 0
+    }
+
     private func attention(_ x: MLXArray, context: MLXArray, name: String, layer: Int,
-                           cosine: MLXArray? = nil, sine: MLXArray? = nil, skip: Bool = false) throws -> MLXArray {
+                           cosine: MLXArray? = nil, sine: MLXArray? = nil, skip: Bool = false,
+                           cacheMode: ReferenceCache? = nil) throws -> MLXArray {
         let n = x.dim(0), w = weights[layer]
         var q = try rms(linear(x, name + ".to_q", layer: layer), weight: w[name + ".q_norm.weight"])
             .reshaped([n, 32, 128]).transposed(1, 0, 2)
         var k = try rms(linear(context, name + ".to_k", layer: layer), weight: w[name + ".k_norm.weight"])
             .reshaped([-1, 32, 128]).transposed(1, 0, 2)
-        let v = try linear(context, name + ".to_v", layer: layer).reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        var v = try linear(context, name + ".to_v", layer: layer).reshaped([-1, 32, 128]).transposed(1, 0, 2)
         if let cosine, let sine {
             func rotate(_ value: MLXArray) -> MLXArray {
                 let pair = value.split(parts: 2, axis: -1)
@@ -234,6 +252,17 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                                      pair[0] * sine + pair[1] * cosine], axis: -1)
             }
             q = rotate(q); k = rotate(k)
+        }
+        switch cacheMode {
+        case .store?:
+            let half = k.dim(1) / 2
+            referenceKV[layer] = (k[0..., half..., 0...].contiguous(), v[0..., half..., 0...].contiguous())
+        case .use?:
+            guard let cached = referenceKV[layer] else { throw Self.fail("reference cache is missing layer \(layer)") }
+            k = concatenated([k, cached.k], axis: 1)
+            v = concatenated([v, cached.v], axis: 1)
+        case nil:
+            break
         }
         var attended = MLXFast.scaledDotProductAttention(queries: q.expandedDimensions(axis: 0),
             keys: k.expandedDimensions(axis: 0), values: v.expandedDimensions(axis: 0),
@@ -247,11 +276,27 @@ final class ROIRefineMXFP8: @unchecked Sendable {
 
     func run(x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray,
              context: MLXArray, cosine: MLXArray, sine: MLXArray, stgBlocks: Set<Int>,
-             paired: Bool = false, skip: Bool = false) throws -> (MLXArray, MLXArray?) {
+             paired: Bool = false, skip: Bool = false, referenceCache: ReferenceCache? = nil) throws -> (MLXArray, MLXArray?) {
         let runStart = stamp()
         defer { record("run_wall", runStart); saveProfile() }
         guard !stgBlocks.isEmpty, stgBlocks.allSatisfy({ (0..<48).contains($0) }) else {
             throw Self.fail("invalid STG blocks")
+        }
+        var cacheMode = paired || skip ? nil : referenceCache
+        var x = x, rowSelect = rowSelect, cosine = cosine, sine = sine
+        let totalRows = x.dim(0)
+        if case .store(let key)? = cacheMode {
+            guard totalRows % 64 == 0 else { cacheMode = nil; return try run(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, context: context, cosine: cosine, sine: sine, stgBlocks: stgBlocks, paired: paired, skip: skip) }
+            releaseReferenceCache()
+            referenceKVKey = key
+            referenceKVRows = totalRows / 2
+        } else if case .use(let key)? = cacheMode {
+            guard referenceKVKey == key, referenceKVRows == totalRows / 2, referenceKV.allSatisfy({ $0 != nil }) else {
+                throw Self.fail("reference cache does not belong to this window")
+            }
+            let half = totalRows / 2
+            x = x[0 ..< half]; rowSelect = rowSelect[0 ..< half]
+            cosine = cosine[0..., 0 ..< half, 0...]; sine = sine[0..., 0 ..< half, 0...]
         }
         let m = modulation.asType(.bfloat16), rows = rowSelect.asType(.bfloat16)
         let pm = promptModulation.asType(.bfloat16), ctx = context.asType(.bfloat16)
@@ -268,7 +313,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                 let perToken = matmul(rows, ada.reshaped([ada.dim(0), -1])).reshaped([-1, 9, 4096])
                 let normalized = rms(hidden) * (1 + perToken[0..., 1, 0...]) + perToken[0..., 0, 0...]
                 hidden = try hidden + attention(normalized, context: normalized, name: "attn1", layer: layer,
-                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer)) * perToken[0..., 2, 0...]
+                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer), cacheMode: cacheMode) * perToken[0..., 2, 0...]
                 let promptParts = (prompt + pm).split(parts: 2, axis: 0).map { $0.squeezed(axis: 0) }
                 hidden = try hidden + attention(rms(hidden) * (1 + perToken[0..., 7, 0...]) + perToken[0..., 6, 0...],
                     context: ctx * (1 + promptParts[1]) + promptParts[0], name: "attn2", layer: layer) * perToken[0..., 8, 0...]
@@ -278,7 +323,11 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             }
             // Checked per segment, not per projection: NaN and Inf carry through to the hidden state.
             let finite = isFinite(hidden).all()
-            eval(hidden, finite)
+            if case .store? = cacheMode {
+                eval([hidden, finite] + range.flatMap { [referenceKV[$0]!.k, referenceKV[$0]!.v] })
+            } else {
+                eval(hidden, finite)
+            }
             guard finite.item(Bool.self) else { throw Self.fail("nonfinite hidden state") }
             return hidden
         }
@@ -289,6 +338,10 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             let perturbed = try segment(common, branch..<48, perturbed: true)
             return (conditional.asType(.float32), perturbed.asType(.float32))
         }
-        return (try segment(x.asType(.bfloat16), 0..<48, perturbed: skip).asType(.float32), nil)
+        var result = try segment(x.asType(.bfloat16), 0..<48, perturbed: skip).asType(.float32)
+        if case .use? = cacheMode {   // the reference rows are never drawn: their output is unused
+            result = concatenated([result, MLXArray.zeros(result.shape, dtype: .float32)], axis: 0)
+        }
+        return (result, nil)
     }
 }
