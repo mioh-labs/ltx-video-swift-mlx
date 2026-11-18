@@ -69,7 +69,7 @@ private struct ROIRefineWindowResult {
 }
 
 private struct ROIRefineWindowsResult {
-    let frames: MLXArray
+    var frames: MLXArray
     var timing: ROIRefineSceneTiming
 }
 
@@ -146,6 +146,9 @@ public final class ROIRefineSession: @unchecked Sendable {
     private let vaeType: DType?
     /// Opt-in public Core ML ANE decoder; GPU DiT stays unchanged.
     private let aneDecoder: ROIRefineANEDecoder?
+    /// PrunaVAED decoder (manifest "decoder": "pruna" with "decoderWeights", or LTX_ROI_DECODER=pruna with
+    /// LTX_ROI_DECODER_WEIGHTS); nil decodes with the stock VAE decoder.
+    private var prunaDecoder: PrunaVideoDecoder?
     public private(set) var lastSceneTiming = ROIRefineSceneTiming()
     /// Debug: LTX_ROI_DUMP_DIR writes each independent (cross-faded) window's DiT inputs and output and each
     /// scene's stitched canvas as raw RGB bytes, so an external sampler can redraw the same windows.
@@ -253,6 +256,31 @@ public final class ROIRefineSession: @unchecked Sendable {
             aneDecoder = nil
         }
         try await pipeline.loadVideoVAEOnly(path: pack.appendingPathComponent("vae.safetensors").path)
+        let decoderName = environment["LTX_ROI_DECODER"] ?? manifest["decoder"] as? String ?? "ltx"
+        switch decoderName {
+        case "ltx": break
+        case "pruna":
+            guard aneDecoder == nil else {
+                throw LTXError.invalidConfiguration("The Pruna decoder cannot be combined with the ANE VAE pipeline")
+            }
+            let weightsFile = environment["LTX_ROI_DECODER_WEIGHTS"] ?? manifest["decoderWeights"] as? String
+            guard let weightsFile, !weightsFile.isEmpty else {
+                throw LTXError.invalidConfiguration("decoder pruna needs decoderWeights (a file in the pack)")
+            }
+            let weightsURL = weightsFile.hasPrefix("/") ? URL(fileURLWithPath: weightsFile) : pack.appendingPathComponent(weightsFile)
+            guard weightsFile.hasPrefix("/") || URL(fileURLWithPath: weightsFile).lastPathComponent == weightsFile else {
+                throw LTXError.invalidConfiguration("decoderWeights must name a file in the pack")
+            }
+            let decoderType: DType = vaeType ?? .float32
+            let arrays = try loadArrays(url: weightsURL).mapValues { $0.asType(decoderType) }
+            let decoder = PrunaVideoDecoder()
+            try decoder.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+            eval(decoder.parameters())
+            prunaDecoder = decoder
+            FileHandle.standardError.write(Data("roi-refine: PrunaVAED decoder (\(weightsURL.lastPathComponent))\n".utf8))
+        default:
+            throw LTXError.invalidConfiguration("Unknown ROI decoder: \(decoderName)")
+        }
         let requestedBlocks = ProcessInfo.processInfo.environment["LTX_ROI_BLOCKS_DIRECTORY"] ?? "blocks"
         guard requestedBlocks == URL(fileURLWithPath: requestedBlocks).lastPathComponent else {
             throw LTXError.invalidConfiguration("LTX_ROI_BLOCKS_DIRECTORY must be one directory name")
@@ -403,7 +431,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             small, canvasHeight: canvas.height, canvasWidth: canvas.width, edges: true
         ).transposed(0, 2, 3, 1) * 2 - 1
         let maskHeight = canvas.height / 2, maskWidth = canvas.width / 2
-        let canvasMasks = shape.toCanvas(
+        var canvasMasks = shape.toCanvas(
             MLXArray(masks, [frames, maskSide, maskSide]), canvasHeight: maskHeight, canvasWidth: maskWidth,
             edges: false
         ).asArray(Float.self)
@@ -464,6 +492,33 @@ public final class ROIRefineSession: @unchecked Sendable {
 
         let prepareTime = Date().timeIntervalSince(prepareStart)
 
+        // Experiment: LTX_ROI_REVERSE=1 draws the scene back to front, so the first (and most error-prone) window is
+        // the one that holds the best-visible frames and the scene's start is drawn last, conditioned on them.
+        let reverseScene = ProcessInfo.processInfo.environment["LTX_ROI_REVERSE"] == "1" && frames > Self.windowFrames
+        if let log = ProcessInfo.processInfo.environment["LTX_ROI_REVERSE_LOG"] {
+            let line = Data("\(Date()) scene \(frames) frames, reverse=\(reverseScene), window \(Self.windowFrames), hop \(Self.windowHop), condition \(Self.conditionFrames)\n".utf8)
+            if let handle = FileHandle(forWritingAtPath: log) { handle.seekToEndOfFile(); handle.write(line); try? handle.close() }
+            else { FileManager.default.createFile(atPath: log, contents: line) }
+        }
+        if reverseScene {
+            let order = MLXArray(Array((0 ..< frames).reversed()).map { Int32($0) })
+            video = MLX.take(video, order, axis: 0)
+            if let current = reference { reference = MLX.take(current, order, axis: 0) }
+            let planeSize = maskHeight * maskWidth
+            var flipped = [Float](repeating: 0, count: canvasMasks.count)
+            for frame in 0 ..< frames {
+                let source = (frames - 1 - frame) * planeSize
+                flipped.replaceSubrange(frame * planeSize ..< (frame + 1) * planeSize,
+                                        with: canvasMasks[source ..< source + planeSize])
+            }
+            canvasMasks = flipped
+            FileHandle.standardError.write(Data("ROI Refine: LTX_ROI_REVERSE scene drawn back to front\n".utf8))
+            if let log = ProcessInfo.processInfo.environment["LTX_ROI_REVERSE_LOG"] {
+                let line = Data("\(Date()) reversed scene of \(frames) frames, window \(Self.windowFrames), hop \(Self.windowHop), condition \(Self.conditionFrames)\n".utf8)
+                if let handle = FileHandle(forWritingAtPath: log) { handle.seekToEndOfFile(); handle.write(line); try? handle.close() }
+                else { FileManager.default.createFile(atPath: log, contents: line) }
+            }
+        }
         var windows = Self.windowHop > 0 && frames > Self.windowFrames
             ? try await averagedWindows(video: video, reference: reference, masks: canvasMasks,
                                         maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
@@ -479,6 +534,10 @@ public final class ROIRefineSession: @unchecked Sendable {
             : try await blendedWindows(video: video, reference: reference, masks: canvasMasks,
                                        maskHeight: maskHeight, maskWidth: maskWidth, frames: frames,
                                        constants: constants, seed: seed)
+        if reverseScene {
+            let order = MLXArray(Array((0 ..< frames).reversed()).map { Int32($0) })
+            windows.frames = MLX.take(windows.frames, order, axis: 0)
+        }
         if let dumpDirectory {
             let scene = dumpDirectory.appendingPathComponent(String(format: "scene-%03d", dumpScene))
             try FileManager.default.createDirectory(at: scene, withIntermediateDirectories: true)
@@ -867,7 +926,7 @@ public final class ROIRefineSession: @unchecked Sendable {
                 "roi-refine: ANE VAE work=%.2fs wait=%.2fs (overlaps GPU DiT; work is not additive)\n",
                 aneStream.workSeconds, aneStream.waitSeconds).utf8))
         } else {
-            decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
+            decoded = await decodeLatents(stitched)
                 .asType(.float32)[0 ..< frames]
         }
         MLX.eval(decoded)
@@ -875,6 +934,13 @@ public final class ROIRefineSession: @unchecked Sendable {
         timing.compose = max(0, Date().timeIntervalSince(operationStart)
             - timing.encode - timing.denoise - timing.decode)
         return ROIRefineWindowsResult(frames: decoded, timing: timing)
+    }
+
+    /// Scene latents (1, 128, latent frames, h, w) to frames (frames, height, width, 3) in 0...1, by the pack's decoder.
+    private func decodeLatents(_ latent: MLXArray) async -> MLXArray {
+        let input = vaeType.map { latent.asType($0) } ?? latent
+        if let prunaDecoder { return prunaDecoder.frames(latent: input) }
+        return await pipeline.decodeFrames(latent: input)
     }
 
     /// Overlapping windows stepping by `windowHop`, denoised in lockstep: after every step each latent slot that
@@ -1023,7 +1089,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         MLX.eval(stitched)
 
         let decodeStart = Date()
-        let decoded = await pipeline.decodeFrames(latent: vaeType.map { stitched.asType($0) } ?? stitched)
+        let decoded = await decodeLatents(stitched)
             .asType(.float32)[0 ..< frames]
         MLX.eval(decoded)
         timing.decode = Date().timeIntervalSince(decodeStart)
@@ -1207,7 +1273,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         let denoise = Date().timeIntervalSince(denoiseStart)
         let decodeStart = Date()
-        let frames = await pipeline.decodeFrames(latent: vaeType.map { latent.asType($0) } ?? latent)
+        let frames = await decodeLatents(latent)
             .asType(.float32)
         MLX.eval(frames)
         let decode = Date().timeIntervalSince(decodeStart)
