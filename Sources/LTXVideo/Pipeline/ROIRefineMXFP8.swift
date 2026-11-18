@@ -151,40 +151,77 @@ final class ROIRefineMXFP8: @unchecked Sendable {
     }
 
     private func linear(_ x: MLXArray, _ name: String, layer: Int) throws -> MLXArray {
+        try linears([(x, name)], layer: layer)[0]
+    }
+
+    /// Several projections of one layer in one command buffer and one wait (LTX_ROI_MXFP8_BATCH=0: one per call).
+    /// Inputs that are the same array are converted once. Each projection's output is the same as `linear` alone.
+    private static let batchProjections = ProcessInfo.processInfo.environment["LTX_ROI_MXFP8_BATCH"] != "0"
+    private func linears(_ items: [(x: MLXArray, name: String)], layer: Int) throws -> [MLXArray] {
+        if !Self.batchProjections, items.count > 1 {
+            return try items.map { try linears([$0], layer: layer)[0] }
+        }
         try Task.checkCancellation()
         let w = weights[layer]
-        var out: MLXArray
-        if let p = projections[catalog.layers[layer].prefix + name] {
+        var outputs = [MLXArray?](repeating: nil, count: items.count)
+        var native: [(index: Int, input: Int, projection: Projection, output: MLXArray)] = []
+        var inputs: [(source: MLXArray, converted: MLXArray)] = []
+        for (index, item) in items.enumerated() {
+            guard let p = projections[catalog.layers[layer].prefix + item.name] else { continue }
+            let x = item.x
             guard x.ndim == 2, x.dim(1) == p.k, x.dim(0) > 0, x.dim(0) % 32 == 0 else {
-                throw Self.fail("unsupported activation shape \(x.shape) for \(name)")
+                throw Self.fail("unsupported activation shape \(x.shape) for \(item.name)")
             }
+            let input: Int
+            if let found = inputs.firstIndex(where: { $0.source === x }) {
+                input = found
+            } else {
+                inputs.append((x, x.asType(.bfloat16).asType(.float16).contiguous()))
+                input = inputs.count - 1
+            }
+            native.append((index, input, p, MLXArray.zeros([x.dim(0), p.n], dtype: .uint16)))
+        }
+        if !native.isEmpty {
             let boundaryStart = stamp()
-            let input = x.asType(.bfloat16).asType(.float16).contiguous()
-            let output = MLXArray.zeros([x.dim(0), p.n], dtype: .uint16)
             let evalStart = stamp()
-            eval(input, output)
+            eval(inputs.map(\.converted) + native.map(\.output))
             record("input_eval_including_pending_MLX", evalStart)
             let bridgeStart = stamp()
-            guard let ib = input.asMTLBuffer(device: device, noCopy: true),
-                  let ob = output.asMTLBuffer(device: device, noCopy: true),
-                  let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-                throw Self.fail("unavailable GPU buffer/command")
+            var inputBuffers: [any MTLBuffer] = []
+            for value in inputs {
+                guard let buffer = value.converted.asMTLBuffer(device: device, noCopy: true) else {
+                    throw Self.fail("unavailable GPU buffer")
+                }
+                inputBuffers.append(buffer)
+            }
+            var outputBuffers: [any MTLBuffer] = []
+            for item in native {
+                guard let buffer = item.output.asMTLBuffer(device: device, noCopy: true) else {
+                    throw Self.fail("unavailable GPU buffer")
+                }
+                outputBuffers.append(buffer)
+            }
+            guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                throw Self.fail("unavailable GPU command")
             }
             record("buffer_bridge", bridgeStart)
             let encodeStart = stamp()
             encoder.setComputePipelineState(kernel)
-            for (index, buffer) in [ib, p.packed, p.scales, p.bias, ob].enumerated() {
-                encoder.setBuffer(buffer, offset: 0, index: index)
+            for (slot, item) in native.enumerated() {
+                let p = item.projection, rows = items[item.index].x.dim(0)
+                for (index, buffer) in [inputBuffers[item.input], p.packed, p.scales, p.bias, outputBuffers[slot]].enumerated() {
+                    encoder.setBuffer(buffer, offset: 0, index: index)
+                }
+                var dims = SIMD4<UInt32>(UInt32(rows), UInt32(p.n), UInt32(p.k), 0)
+                encoder.setBytes(&dims, length: 16, index: 5)
+                encoder.dispatchThreadgroups(MTLSize(width: (p.n + tile - 1) / tile, height: (rows + rowTile - 1) / rowTile, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             }
-            var dims = SIMD4<UInt32>(UInt32(x.dim(0)), UInt32(p.n), UInt32(p.k), 0)
-            encoder.setBytes(&dims, length: 16, index: 5)
-            encoder.dispatchThreadgroups(MTLSize(width: (p.n + tile - 1) / tile, height: (x.dim(0) + rowTile - 1) / rowTile, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             encoder.endEncoding()
             record("encode_CPU", encodeStart)
             let waitStart = stamp()
             // Unique evaluated MLX buffers remain alive and unmodified until Metal completes.
-            withExtendedLifetime((input, output, ib, ob)) {
+            withExtendedLifetime((inputs, native, inputBuffers, outputBuffers)) {
                 command.commit()
                 command.waitUntilCompleted()
             }
@@ -195,21 +232,28 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             }
             record("linear_boundary_wall", boundaryStart)
             if let error = command.error { throw error }
-            out = output.view(dtype: .bfloat16)
-        } else {
-            guard let weight = w[name + ".weight"], let bias = w[name + ".bias"] else {
-                throw Self.fail("missing projection \(name)")
-            }
-            out = addMM(bias, x, weight.T)
+            for item in native { outputs[item.index] = item.output.view(dtype: .bfloat16) }
         }
-        if let down = w[name + ".lora_down"], let up = w[name + ".lora_up"] {
-            if down.dtype == .float32 {
-                out = (out.asType(.float32) + matmul(matmul(x.asType(.float32), down.T), up.T)).asType(out.dtype)
+        return try items.enumerated().map { index, item in
+            let x = item.x, name = item.name
+            var out: MLXArray
+            if let native = outputs[index] {
+                out = native
             } else {
-                out = out + matmul(matmul(x, down.T), up.T)
+                guard let weight = w[name + ".weight"], let bias = w[name + ".bias"] else {
+                    throw Self.fail("missing projection \(name)")
+                }
+                out = addMM(bias, x, weight.T)
             }
+            if let down = w[name + ".lora_down"], let up = w[name + ".lora_up"] {
+                if down.dtype == .float32 {
+                    out = (out.asType(.float32) + matmul(matmul(x.asType(.float32), down.T), up.T)).asType(out.dtype)
+                } else {
+                    out = out + matmul(matmul(x, down.T), up.T)
+                }
+            }
+            return out
         }
-        return out
     }
 
     private func rms(_ x: MLXArray, weight: MLXArray? = nil) -> MLXArray {
@@ -240,11 +284,10 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                            cosine: MLXArray? = nil, sine: MLXArray? = nil, skip: Bool = false,
                            cacheMode: ReferenceCache? = nil) throws -> MLXArray {
         let n = x.dim(0), w = weights[layer]
-        var q = try rms(linear(x, name + ".to_q", layer: layer), weight: w[name + ".q_norm.weight"])
-            .reshaped([n, 32, 128]).transposed(1, 0, 2)
-        var k = try rms(linear(context, name + ".to_k", layer: layer), weight: w[name + ".k_norm.weight"])
-            .reshaped([-1, 32, 128]).transposed(1, 0, 2)
-        var v = try linear(context, name + ".to_v", layer: layer).reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        let projected = try linears([(x, name + ".to_q"), (context, name + ".to_k"), (context, name + ".to_v")], layer: layer)
+        var q = rms(projected[0], weight: w[name + ".q_norm.weight"]).reshaped([n, 32, 128]).transposed(1, 0, 2)
+        var k = rms(projected[1], weight: w[name + ".k_norm.weight"]).reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        var v = projected[2].reshaped([-1, 32, 128]).transposed(1, 0, 2)
         if let cosine, let sine {
             func rotate(_ value: MLXArray) -> MLXArray {
                 let pair = value.split(parts: 2, axis: -1)
