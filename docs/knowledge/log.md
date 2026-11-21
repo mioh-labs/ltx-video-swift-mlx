@@ -634,3 +634,5 @@
 2026-11-06: Encoder implicit spatial padding + Pruna fused GPU preparation: synthetic121 median7.122 ->6.916s; reverse order confirms, output matches previous fast-Attention candidate. Encoder active peak+2.4GB documented; tests, installed pack and PC backup verified.
 
 2026-11-06: Encoder keeps MLX Winograd transforms, shares one T+2 input transform across3 temporal taps, and moves the64 transformed GEMMs to MPP TensorOps: exact F9/F121 latent and final synthetic output, encoder3.918 ->2.927s, pipeline7.018 ->6.009s. Optional installed pack, fallback, tests and PC runtime/source backup verified; app selection unchanged.
+
+2026-11-22: MXFP8 DiT elementwise chains compiled, per-step host round trip removed and scene encodes shared: STG 1 4-step denoise 124 -> about 105 s with byte-identical output; remaining profile split, residency-set and unretained-reference trials recorded. Core AI MX custom kernel re-tried with coreai-torch 0.4.2 and 0.4.4 on macOS 27.3: not usable.

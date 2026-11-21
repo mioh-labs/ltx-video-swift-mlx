@@ -48,6 +48,8 @@ or re-litigated.
 * [ROI aligned bf16 VAE deployment](decisions/roi-aligned-bf16-vae-deployment.md) - decoder-only scoped arithmetic and four-frame matrix chunks, verified and installed in mioh packs
 
 * [MXFP8 real layers with separate LoRA](decisions/roi-mxfp8-layer-lora-pilot.md) - native Swift/Metal backend deployed; 48 layers resident, separate LoRA; neutral full-sampler 0.585→0.733fps; mapped GPU memory caveats and rollback documented
+* [MXFP8 DiT elementwise fusion, shared inputs and encodes](decisions/roi-mxfp8-dit-elementwise-fusion-20261122.md) - compiled norm/modulation/RoPE/residual kernels, no per-step host round trip, one scene encode: STG 1 denoise 124 -> about 105 s, outputs byte-identical; remaining time split and rejected trials
+* [Core AI cannot host the MXFP8 kernel on macOS 27.3](decisions/roi-coreai-mx-kernel-toolchain-20261122.md) - 0.4.2 rejects the MX types, 0.4.4 fails even a trivial custom kernel; stay on native Metal plus MLX
 
 * [Four new Apple memory trials](decisions/roi-apple-new-memory-trials.md) - output reuse is byte-identical but saves only ~19 MiB end to end; native attention retained, MXFP8/4 run in standalone Metal 4.1, AOT shows no steady-state RAM win
 
