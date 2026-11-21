@@ -952,8 +952,6 @@ public final class ROIRefineSession: @unchecked Sendable {
         return ROIRefineWindowsResult(frames: decoded, timing: timing)
     }
 
-    /// LTX_ROI_REFERENCE_DOWNSCALE=2 (control experiment): the reference frames (frames, height, width, 3) averaged
-    /// over 2x2 pixels before encoding, so the DiT gets a quarter of the reference tokens.
     /// The mosaic-reference packs use the scene itself as the reference, so one scene encode can serve both. Checked on
     /// the frames (after any reference downscale), never assumed; LTX_ROI_SHARE_ENCODE=0 keeps the two encodes.
     private func sceneReferenceIsVideo(video: MLXArray, reference: MLXArray) -> Bool {
@@ -962,6 +960,8 @@ public final class ROIRefineSession: @unchecked Sendable {
         return MLX.all(reference .== video).item(Bool.self)
     }
 
+    /// LTX_ROI_REFERENCE_DOWNSCALE=2 (control experiment): the reference frames (frames, height, width, 3) averaged
+    /// over 2x2 pixels before encoding, so the DiT gets a quarter of the reference tokens.
     private static func downscaledReference(_ frames: MLXArray) -> MLXArray {
         guard ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_DOWNSCALE"] == "2" else { return frames }
         let f = frames.dim(0), h = frames.dim(1), w = frames.dim(2), c = frames.dim(3)
