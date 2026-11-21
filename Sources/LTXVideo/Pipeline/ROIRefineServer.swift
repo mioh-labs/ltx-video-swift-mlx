@@ -174,6 +174,13 @@ public final class ROIRefineSession: @unchecked Sendable {
     private var sceneMaps: [MLXArray]?
 
     /// The injection latent (1, 128, F, H, W) of the clip `clip` cuts from a scene map video, nil without maps.
+    /// Measurement only: LTX_ROI_STAGE_LOG=1 prints how long each stage outside the DiT takes.
+    private static let stageLog = ProcessInfo.processInfo.environment["LTX_ROI_STAGE_LOG"] == "1"
+    private static func logStage(_ name: String, since start: Date) {
+        guard stageLog else { return }
+        FileHandle.standardError.write(Data(String(format: "ROI Refine stage: %@ %.2fs\n", name, Date().timeIntervalSince(start)).utf8))
+    }
+
     private func injectionLatent(_ clip: (MLXArray) -> MLXArray) async throws -> MLXArray? {
         guard let mapInjection, let sceneMaps else { return nil }
         var latents: [MLXArray] = []
@@ -491,6 +498,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         if let reference { MLX.eval(reference) }
 
         let prepareTime = Date().timeIntervalSince(prepareStart)
+        Self.logStage("prepare", since: prepareStart)
 
         // Experiment: LTX_ROI_REVERSE=1 draws the scene back to front, so the first (and most error-prone) window is
         // the one that holds the best-visible frames and the scene's start is drawn last, conditioned on them.
@@ -554,6 +562,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         result = MLX.clip(result, min: 0, max: 1).asType(.float16)
         MLX.eval(result)
         let output = result.asArray(Float16.self)
+        Self.logStage("final compose", since: composeStart)
         windows.timing.prepare = prepareTime
         windows.timing.compose += Date().timeIntervalSince(composeStart)
         windows.timing.total = Date().timeIntervalSince(totalStart)
@@ -617,14 +626,19 @@ public final class ROIRefineSession: @unchecked Sendable {
             if real < window {   // short scene: repeat the last frame, keep only the real ones
                 clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
             }
+            let tokenStart = Date()
             let tokens = drawnTokens(
                 masks: masks, height: maskHeight, width: maskWidth, frames: start ..< start + real)
+            Self.logStage("token mask", since: tokenStart)
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
+                let injectionStart = Date()
+                let injected = try await injectionLatent { Self.windowClip($0, start: start, real: real) }
+                Self.logStage("map injection encode", since: injectionStart)
                 let refined = try await refineWindow(
                     clip: clip.transposed(3, 0, 1, 2)[.newAxis],
                     reference: reference.map { Self.windowClip($0, start: start, real: real) },
-                    injection: try await injectionLatent { Self.windowClip($0, start: start, real: real) },
+                    injection: injected,
                     tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start),
                     initialNoise: windowNoise(
                         seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
@@ -804,7 +818,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)
         MLX.eval(sourceScene)
         let referenceScene: MLXArray?
-        if let reference {
+        if let reference = reference.map(Self.downscaledReference) {
             let padded = paddedFrames == frames ? reference : MLX.concatenated([
                 reference, MLX.repeated(reference[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
             ])
@@ -936,6 +950,14 @@ public final class ROIRefineSession: @unchecked Sendable {
         return ROIRefineWindowsResult(frames: decoded, timing: timing)
     }
 
+    /// LTX_ROI_REFERENCE_DOWNSCALE=2 (control experiment): the reference frames (frames, height, width, 3) averaged
+    /// over 2x2 pixels before encoding, so the DiT gets a quarter of the reference tokens.
+    private static func downscaledReference(_ frames: MLXArray) -> MLXArray {
+        guard ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_DOWNSCALE"] == "2" else { return frames }
+        let f = frames.dim(0), h = frames.dim(1), w = frames.dim(2), c = frames.dim(3)
+        return frames.reshaped([f, h / 2, 2, w / 2, 2, c]).mean(axes: [2, 4]).asType(frames.dtype)
+    }
+
     /// Scene latents (1, 128, latent frames, h, w) to frames (frames, height, width, 3) in 0...1, by the pack's decoder.
     private func decodeLatents(_ latent: MLXArray) async -> MLXArray {
         let input = vaeType.map { latent.asType($0) } ?? latent
@@ -980,7 +1002,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         let sourceScene = try await encodeScene(video)
         var referenceScene: MLXArray? = nil
-        if let reference { referenceScene = try await encodeScene(reference) }
+        if let reference { referenceScene = try await encodeScene(Self.downscaledReference(reference)) }
         let injectionScene = try await injectionLatent { map in
             (paddedFrames == frames ? map : MLX.concatenated([
                 map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
@@ -1252,12 +1274,26 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)
         MLX.eval(source)
         var referenceLatent: MLXArray? = nil
-        if let reference {
-            referenceLatent = try await pipeline.encodeVideoLatents(
-                frames: vaeType.map { reference.asType($0) } ?? reference).asType(.float32)
-            MLX.eval(referenceLatent!)
+        if var reference {
+            if ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_DOWNSCALE"] == "2" {   // (1, 3, F, H, W)
+                let f = reference.dim(2), h = reference.dim(3), w = reference.dim(4)
+                reference = reference.reshaped([1, 3, f, h / 2, 2, w / 2, 2]).mean(axes: [4, 6]).asType(reference.dtype)
+            }
+            // The mosaic-reference packs use the clip itself as the reference: one encode serves both. Checked on the
+            // frames, not assumed: chained windows replace clip frames with kept ones.
+            let identical = mosaicReference && reference.shape == clip.shape
+                && MLX.all(reference .== clip).item(Bool.self)
+            Self.logStage("encode source", since: encodeStart)
+            if identical && ProcessInfo.processInfo.environment["LTX_ROI_SHARE_ENCODE"] != "0" {
+                referenceLatent = source
+            } else {
+                referenceLatent = try await pipeline.encodeVideoLatents(
+                    frames: vaeType.map { reference.asType($0) } ?? reference).asType(.float32)
+                MLX.eval(referenceLatent!)
+            }
         }
         let encode = Date().timeIntervalSince(encodeStart)
+        Self.logStage("encode total", since: encodeStart)
         var encoded = ["source": source]
         if let referenceLatent { encoded["reference"] = referenceLatent }
         ROIParityTrace.save("encode", encoded)
@@ -1277,6 +1313,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)
         MLX.eval(frames)
         let decode = Date().timeIntervalSince(decodeStart)
+        Self.logStage("decode", since: decodeStart)
         ROIParityTrace.save("final", ["latent": latent, "frames": frames.asType(.float16)])
         // No Memory.clearCache() here: source/latent/frames would still be referenced, so nothing would be
         // released. The window loops clear the cache at the start of the next window, once this one's arrays

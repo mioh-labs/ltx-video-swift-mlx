@@ -21,7 +21,7 @@ func roiTemporalNoise(
     guard rho > 0, frames > 1 else { return independent }
     let plane = height * width
     let target = frames * plane
-    precondition(independent.dim(0) == 2 * target)
+    precondition(independent.dim(0) >= target)
     let channels = independent.dim(1)
     let source = independent[0 ..< target].reshaped([frames, plane, channels])
     let innovation = sqrt(max(0, 1 - rho * rho))
@@ -31,7 +31,7 @@ func roiTemporalNoise(
         timeline.append(timeline[frame - 1] * rho + source[frame ..< frame + 1] * innovation)
     }
     let correlated = MLX.concatenated(timeline, axis: 0).reshaped([target, channels])
-    return MLX.concatenated([correlated, independent[target ..< 2 * target]], axis: 0)
+    return MLX.concatenated([correlated, independent[target...]], axis: 0)
 }
 
 /// The generation noise of latent frames `first ..< first + count` of a whole video, (count * plane, 128).
@@ -918,8 +918,13 @@ extension LTXPipeline {
         allowPruning: Bool = true
     ) throws -> ROIDenoiseWindow {
         let target = shape.frames * shape.height * shape.width
+        // Opt-in control experiment (LTX_ROI_REFERENCE_DOWNSCALE=2 with LTX_ROI_REFERENCE_ROPE): the reference latent is
+        // encoded at half width and height and its positions are scaled into the target's frame, as ltx-core's
+        // VideoConditionByReferenceLatent(downscale_factor: 2); the RoPE file holds target then reference positions.
+        let downscaledReference = reference.map { $0.shape != source.shape } ?? false
         guard tokenMask.count == target, constants["rope_cosine"].dim(1) == 2 * target,
-            reference.map({ $0.shape == source.shape }) ?? true
+            reference.map({ $0.shape == source.shape
+                || ($0.dim(2) == source.dim(2) && $0.dim(3) * 2 == source.dim(3) && $0.dim(4) * 2 == source.dim(4)) }) ?? true
         else {
             throw LTXError.invalidConfiguration("token mask / constants / reference do not match a \(target)-token window")
         }
@@ -927,7 +932,7 @@ extension LTXPipeline {
         let sourceTokens = patchify(source).asType(.float32)[0]                   // (target, 128)
         let referenceTokens = reference.map { patchify($0).asType(.float32)[0] } ?? sourceTokens
         var clean = MLX.concatenated([sourceTokens, referenceTokens], axis: 0)   // + appended reference
-        var draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([target], type: Bool.self)])
+        var draw = MLX.concatenated([MLXArray(tokenMask, [target]) .> 0.5, MLXArray.zeros([referenceTokens.dim(0)], type: Bool.self)])
         MLXRandom.seed(seed)
         let independentNoise = MLXRandom.normal(clean.shape)
         let requestedCorrelation = ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
@@ -942,7 +947,7 @@ extension LTXPipeline {
             // Reference tokens are always kept clean, but retain independent values
             // for the shared tensor shape used by pruning and row selection.
             noise = MLX.concatenated([
-                sceneNoise, independentNoise[target ..< 2 * target],
+                sceneNoise, independentNoise[target...],
             ], axis: 0)
         } else {
             noise = roiTemporalNoise(
@@ -955,7 +960,18 @@ extension LTXPipeline {
         // pruning grew the server past 60 GB until the GPU command buffers failed.
         var subset: [Int32]? = nil
         var rope: (cosine: NDArray, sine: NDArray)? = nil
-        let margin = allowPruning
+        if downscaledReference {
+            guard let file = ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_ROPE"] else {
+                throw LTXError.invalidConfiguration("a downscaled reference needs LTX_ROI_REFERENCE_ROPE")
+            }
+            let arrays = try loadArrays(url: URL(fileURLWithPath: file))
+            guard let cosine = arrays["rope_cosine"], let sine = arrays["rope_sine"], cosine.dim(1) == clean.dim(0) else {
+                throw LTXError.invalidConfiguration("LTX_ROI_REFERENCE_ROPE does not hold \(clean.dim(0)) positions")
+            }
+            rope = (NDArray(scalars: cosine.asType(.float32).asArray(Float.self), shape: cosine.shape),
+                    NDArray(scalars: sine.asType(.float32).asArray(Float.self), shape: sine.shape))
+        }
+        let margin = allowPruning && !downscaledReference
             ? ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1 : -1
         if margin >= 0 {
             // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
@@ -1018,7 +1034,7 @@ extension LTXPipeline {
             guard pending.shape == source.shape else {
                 throw LTXError.invalidConfiguration("map injection does not match the window: \(pending.shape) vs \(source.shape)")
             }
-            var full = MLX.concatenated([patchify(pending).asType(.float32)[0], MLXArray.zeros([target, sourceTokens.dim(1)])], axis: 0)
+            var full = MLX.concatenated([patchify(pending).asType(.float32)[0], MLXArray.zeros([referenceTokens.dim(0), sourceTokens.dim(1)])], axis: 0)
             if let subset { full = full[MLXArray(subset)] }
             injection = MLX.where(draw2d, full, MLXArray(Float(0)))
             MLX.eval(injection!)
@@ -1062,7 +1078,9 @@ extension LTXPipeline {
             }
             // reference-token cache: only for the single conditional pass of a guidance-distilled model
             let referenceCache: ROIRefineMXFP8.ReferenceCache? = window.referenceCacheKey.flatMap { key in
-                guidance.cfg == 1 && guidance.stg == 0 ? (step == 0 ? .store(key) : .use(key)) : nil
+                let target = window.subset.map { $0.count / 2 } ?? window.sourceTokens.dim(0)
+                return guidance.cfg == 1 && guidance.stg == 0
+                    ? (step == 0 ? .store(key: key, target: target) : .use(key: key, target: target)) : nil
             }
             func velocity(negative: Bool = false) async throws -> MLXArray {
                 head(try await dit(

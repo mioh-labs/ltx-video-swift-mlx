@@ -263,16 +263,19 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         return out.asType(x.dtype)
     }
 
-    /// Reference-token cache (opt-in, LTX_ROI_REFERENCE_CACHE=1): the appended reference tokens are the second half
-    /// of the rows and always clean. `store` runs every row and keeps the reference half's self-attention keys and
+    /// Reference-token cache (opt-in, LTX_ROI_REFERENCE_CACHE=1): the rows after the first `target` are the appended
+    /// reference tokens, always clean (as many as the target rows, or fewer for a downscaled reference). `store` runs every row and keeps the reference half's self-attention keys and
     /// values per layer; `use` then runs only the target half and attends over its own keys plus the stored ones.
     /// The reference rows' hidden states are not recomputed, so they keep the step-0 view of the target (approximate).
     enum ReferenceCache {
-        case store(Int)
-        case use(Int)
+        case store(key: Int, target: Int)
+        case use(key: Int, target: Int)
     }
     private var referenceKV: [(k: MLXArray, v: MLXArray)?] = Array(repeating: nil, count: 48)
     private var referenceKVKey: Int?
+    /// Measurement only (LTX_ROI_SKIP_LAYERS="5,8,11"): layers that are not run. Quality is not meant to hold.
+    private let skippedLayers: Set<Int> = Set((ProcessInfo.processInfo.environment["LTX_ROI_SKIP_LAYERS"] ?? "")
+        .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
     private var referenceKVRows = 0
     func releaseReferenceCache() {
         referenceKV = Array(repeating: nil, count: 48)
@@ -298,7 +301,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         }
         switch cacheMode {
         case .store?:
-            let half = k.dim(1) / 2
+            let half = referenceKVRows
             referenceKV[layer] = (k[0..., half..., 0...].contiguous(), v[0..., half..., 0...].contiguous())
         case .use?:
             guard let cached = referenceKV[layer] else { throw Self.fail("reference cache is missing layer \(layer)") }
@@ -328,16 +331,18 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         var cacheMode = paired || skip ? nil : referenceCache
         var x = x, rowSelect = rowSelect, cosine = cosine, sine = sine
         let totalRows = x.dim(0)
-        if case .store(let key)? = cacheMode {
-            guard totalRows % 64 == 0 else { cacheMode = nil; return try run(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, context: context, cosine: cosine, sine: sine, stgBlocks: stgBlocks, paired: paired, skip: skip) }
+        if case .store(let key, let target)? = cacheMode {
+            guard target > 0, target < totalRows, target % 32 == 0 else {
+                return try run(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, context: context, cosine: cosine, sine: sine, stgBlocks: stgBlocks, paired: paired, skip: skip)
+            }
             releaseReferenceCache()
             referenceKVKey = key
-            referenceKVRows = totalRows / 2
-        } else if case .use(let key)? = cacheMode {
-            guard referenceKVKey == key, referenceKVRows == totalRows / 2, referenceKV.allSatisfy({ $0 != nil }) else {
+            referenceKVRows = target
+        } else if case .use(let key, let target)? = cacheMode {
+            guard referenceKVKey == key, referenceKVRows == target, referenceKV.enumerated().allSatisfy({ $0.element != nil || skippedLayers.contains($0.offset) }) else {
                 throw Self.fail("reference cache does not belong to this window")
             }
-            let half = totalRows / 2
+            let half = target
             x = x[0 ..< half]; rowSelect = rowSelect[0 ..< half]
             cosine = cosine[0..., 0 ..< half, 0...]; sine = sine[0..., 0 ..< half, 0...]
         }
@@ -348,6 +353,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             var hidden = start
             for layer in range {
                 try Task.checkCancellation()
+                if skippedLayers.contains(layer) { continue }
                 let w = weights[layer]
                 guard let table = w["scale_shift_table"], let prompt = w["prompt_scale_shift_table"] else {
                     throw Self.fail("missing modulation tables")
@@ -367,7 +373,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             // Checked per segment, not per projection: NaN and Inf carry through to the hidden state.
             let finite = isFinite(hidden).all()
             if case .store? = cacheMode {
-                eval([hidden, finite] + range.flatMap { [referenceKV[$0]!.k, referenceKV[$0]!.v] })
+                eval([hidden, finite] + range.filter { !skippedLayers.contains($0) }.flatMap { [referenceKV[$0]!.k, referenceKV[$0]!.v] })
             } else {
                 eval(hidden, finite)
             }
@@ -383,7 +389,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         }
         var result = try segment(x.asType(.bfloat16), 0..<48, perturbed: skip).asType(.float32)
         if case .use? = cacheMode {   // the reference rows are never drawn: their output is unused
-            result = concatenated([result, MLXArray.zeros(result.shape, dtype: .float32)], axis: 0)
+            result = concatenated([result, MLXArray.zeros([totalRows - result.dim(0), result.dim(1)], dtype: .float32)], axis: 0)
         }
         return (result, nil)
     }
