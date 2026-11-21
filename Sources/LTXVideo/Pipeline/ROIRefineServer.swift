@@ -818,7 +818,9 @@ public final class ROIRefineSession: @unchecked Sendable {
             .asType(.float32)
         MLX.eval(sourceScene)
         let referenceScene: MLXArray?
-        if let reference = reference.map(Self.downscaledReference) {
+        if let reference = reference.map(Self.downscaledReference), sceneReferenceIsVideo(video: video, reference: reference) {
+            referenceScene = sourceScene   // identical frames: one encode serves both
+        } else if let reference = reference.map(Self.downscaledReference) {
             let padded = paddedFrames == frames ? reference : MLX.concatenated([
                 reference, MLX.repeated(reference[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
             ])
@@ -952,6 +954,14 @@ public final class ROIRefineSession: @unchecked Sendable {
 
     /// LTX_ROI_REFERENCE_DOWNSCALE=2 (control experiment): the reference frames (frames, height, width, 3) averaged
     /// over 2x2 pixels before encoding, so the DiT gets a quarter of the reference tokens.
+    /// The mosaic-reference packs use the scene itself as the reference, so one scene encode can serve both. Checked on
+    /// the frames (after any reference downscale), never assumed; LTX_ROI_SHARE_ENCODE=0 keeps the two encodes.
+    private func sceneReferenceIsVideo(video: MLXArray, reference: MLXArray) -> Bool {
+        guard mosaicReference, ProcessInfo.processInfo.environment["LTX_ROI_SHARE_ENCODE"] != "0",
+              reference.shape == video.shape else { return false }
+        return MLX.all(reference .== video).item(Bool.self)
+    }
+
     private static func downscaledReference(_ frames: MLXArray) -> MLXArray {
         guard ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_DOWNSCALE"] == "2" else { return frames }
         let f = frames.dim(0), h = frames.dim(1), w = frames.dim(2), c = frames.dim(3)
@@ -1002,7 +1012,12 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         let sourceScene = try await encodeScene(video)
         var referenceScene: MLXArray? = nil
-        if let reference { referenceScene = try await encodeScene(Self.downscaledReference(reference)) }
+        if let reference {
+            let scaled = Self.downscaledReference(reference)
+            referenceScene = sceneReferenceIsVideo(video: video, reference: scaled)
+                ? sourceScene   // identical frames: one encode serves both
+                : try await encodeScene(scaled)
+        }
         let injectionScene = try await injectionLatent { map in
             (paddedFrames == frames ? map : MLX.concatenated([
                 map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),

@@ -174,6 +174,8 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             stgBlocks: Self.stgBlocks, paired: paired, skip: skip, referenceCache: referenceCache)
     }
     func releaseReferenceCache() { nativeMXFP8?.releaseReferenceCache() }
+    /// MXFP8 reads its MLX inputs functionally (never in place), so callers can share them between passes.
+    var usesNativeMXFP8: Bool { nativeMXFP8 != nil }
     private static let profileGroups = ProcessInfo.processInfo.environment["LTX_ROI_PROFILE_GROUPS"] == "1"
     private struct Group {
         let function: InferenceFunction?
@@ -1068,8 +1070,13 @@ extension LTXPipeline {
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             // the guided passes send the same inputs several times: each pass gets its own copy
-            let xValues = x.asArray(Float.self), xShape = x.shape
-            let rowValues = rowSelect.asArray(Float.self), rowShape = rowSelect.shape
+            // (the MXFP8 path only reads them, so it shares the arrays instead of a 128 MiB host round trip per step)
+            let shareInputs = dit.usesNativeMXFP8
+            let xValues = shareInputs ? [] : x.asArray(Float.self), xShape = x.shape
+            let rowValues = shareInputs ? [] : rowSelect.asArray(Float.self), rowShape = rowSelect.shape
+            if shareInputs { MLX.eval(x) }
+            func xInput() -> MLXArray { shareInputs ? x : MLXArray(xValues, xShape) }
+            func rowInput() -> MLXArray { shareInputs ? rowSelect : MLXArray(rowValues, rowShape) }
             func head(_ hidden: MLXArray) -> MLXArray {
                 let mean = hidden.mean(axis: -1, keepDims: true)
                 let variance = ((hidden - mean) * (hidden - mean)).mean(axis: -1, keepDims: true)
@@ -1084,8 +1091,8 @@ extension LTXPipeline {
             }
             func velocity(negative: Bool = false) async throws -> MLXArray {
                 head(try await dit(
-                    x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
-                    rowSelect: MLXArray(rowValues, rowShape),
+                    x: xInput(), modulation: constants["modulation_\(step)"],
+                    rowSelect: rowInput(),
                     promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step],
                     rope: rope, negative: negative, referenceCache: negative ? nil : referenceCache))
             }
@@ -1095,8 +1102,8 @@ extension LTXPipeline {
             if ROIParityTrace.directory != nil, step == 0 { ROIParityTrace.groupLabel = "step-00" }
             if guidance.stg != 0 {
                 let pair = try await dit.conditionalAndPerturbed(
-                    x: MLXArray(xValues, xShape), modulation: constants["modulation_\(step)"],
-                    rowSelect: MLXArray(rowValues, rowShape),
+                    x: xInput(), modulation: constants["modulation_\(step)"],
+                    rowSelect: rowInput(),
                     promptModulation: constants["prompt_modulation_\(step)"], step: constants.exportedRows[step],
                     rope: rope)
                 conditional = head(pair.conditional)
