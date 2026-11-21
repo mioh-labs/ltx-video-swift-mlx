@@ -3,6 +3,7 @@
 import Darwin
 import Foundation
 import Metal
+import QuartzCore
 @preconcurrency import MLX
 import MLXNN
 
@@ -221,12 +222,17 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             record("encode_CPU", encodeStart)
             let waitStart = stamp()
             // Unique evaluated MLX buffers remain alive and unmodified until Metal completes.
+            var committedAt = 0.0, completedAt = 0.0
             withExtendedLifetime((inputs, native, inputBuffers, outputBuffers)) {
+                committedAt = CACurrentMediaTime()
                 command.commit()
                 command.waitUntilCompleted()
+                completedAt = CACurrentMediaTime()
             }
             record("commit_and_wait_wall", waitStart)
             if profilePath != nil {
+                profile["gpu_start_latency", default: 0] += max(0, command.gpuStartTime - committedAt)
+                profile["completion_notice_latency", default: 0] += max(0, completedAt - command.gpuEndTime)
                 profile["TensorOps_GPU", default: 0] += command.gpuEndTime - command.gpuStartTime
                 profileCalls += 1
             }
