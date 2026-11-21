@@ -263,6 +263,32 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         return out.asType(x.dtype)
     }
 
+    /// Elementwise chains as single compiled kernels (same arithmetic and dtypes as the plain ops, fewer passes over
+    /// the activations). LTX_ROI_FUSE=0 runs the plain ops.
+    private static let fuse = ProcessInfo.processInfo.environment["LTX_ROI_FUSE"] != "0"
+    private static let fusedNormModulate = compile(shapeless: true) { (x: MLXArray, scale: MLXArray, shift: MLXArray) -> MLXArray in
+        let f = x.asType(.float32)
+        let normalized = (f * rsqrt((f * f).mean(axis: -1, keepDims: true) + 1e-6)).asType(x.dtype)
+        return normalized * (1 + scale) + shift
+    }
+    private static let fusedNormWeighted = compile(shapeless: true) { (x: MLXArray, weight: MLXArray) -> MLXArray in
+        let f = x.asType(.float32)
+        return ((f * rsqrt((f * f).mean(axis: -1, keepDims: true) + 1e-6)) * weight.asType(.float32)).asType(x.dtype)
+    }
+    private static let fusedGatedResidual = compile(shapeless: true) { (hidden: MLXArray, update: MLXArray, gate: MLXArray) -> MLXArray in
+        hidden + update * gate
+    }
+    private static let fusedRotate = compile(shapeless: false) { (value: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray in
+        let pair = value.split(parts: 2, axis: -1)
+        return concatenated([pair[0] * cosine - pair[1] * sine, pair[0] * sine + pair[1] * cosine], axis: -1)
+    }
+    private func normModulate(_ x: MLXArray, scale: MLXArray, shift: MLXArray) -> MLXArray {
+        Self.fuse ? Self.fusedNormModulate(x, scale, shift) : rms(x) * (1 + scale) + shift
+    }
+    private func residual(_ hidden: MLXArray, _ update: MLXArray, gate: MLXArray) -> MLXArray {
+        Self.fuse ? Self.fusedGatedResidual(hidden, update, gate) : hidden + update * gate
+    }
+
     /// Reference-token cache (opt-in, LTX_ROI_REFERENCE_CACHE=1): the rows after the first `target` are the appended
     /// reference tokens, always clean (as many as the target rows, or fewer for a downscaled reference). `store` runs every row and keeps the reference half's self-attention keys and
     /// values per layer; `use` then runs only the target half and attends over its own keys plus the stored ones.
@@ -288,11 +314,16 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                            cacheMode: ReferenceCache? = nil) throws -> MLXArray {
         let n = x.dim(0), w = weights[layer]
         let projected = try linears([(x, name + ".to_q"), (context, name + ".to_k"), (context, name + ".to_v")], layer: layer)
-        var q = rms(projected[0], weight: w[name + ".q_norm.weight"]).reshaped([n, 32, 128]).transposed(1, 0, 2)
-        var k = rms(projected[1], weight: w[name + ".k_norm.weight"]).reshaped([-1, 32, 128]).transposed(1, 0, 2)
+        func headNorm(_ value: MLXArray, _ weight: MLXArray?) -> MLXArray {
+            if Self.fuse, let weight { return Self.fusedNormWeighted(value, weight) }
+            return rms(value, weight: weight)
+        }
+        var q = headNorm(projected[0], w[name + ".q_norm.weight"]).reshaped([n, 32, 128]).transposed(1, 0, 2)
+        var k = headNorm(projected[1], w[name + ".k_norm.weight"]).reshaped([-1, 32, 128]).transposed(1, 0, 2)
         var v = projected[2].reshaped([-1, 32, 128]).transposed(1, 0, 2)
         if let cosine, let sine {
             func rotate(_ value: MLXArray) -> MLXArray {
+                if Self.fuse { return Self.fusedRotate(value, cosine, sine) }
                 let pair = value.split(parts: 2, axis: -1)
                 return concatenated([pair[0] * cosine - pair[1] * sine,
                                      pair[0] * sine + pair[1] * cosine], axis: -1)
@@ -360,15 +391,15 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                 }
                 let ada = (table.asType(.float32).expandedDimensions(axis: 0) + m.asType(.float32)).asType(hidden.dtype)
                 let perToken = matmul(rows, ada.reshaped([ada.dim(0), -1])).reshaped([-1, 9, 4096])
-                let normalized = rms(hidden) * (1 + perToken[0..., 1, 0...]) + perToken[0..., 0, 0...]
-                hidden = try hidden + attention(normalized, context: normalized, name: "attn1", layer: layer,
-                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer), cacheMode: cacheMode) * perToken[0..., 2, 0...]
+                let normalized = normModulate(hidden, scale: perToken[0..., 1, 0...], shift: perToken[0..., 0, 0...])
+                hidden = try residual(hidden, attention(normalized, context: normalized, name: "attn1", layer: layer,
+                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer), cacheMode: cacheMode), gate: perToken[0..., 2, 0...])
                 let promptParts = (prompt + pm).split(parts: 2, axis: 0).map { $0.squeezed(axis: 0) }
-                hidden = try hidden + attention(rms(hidden) * (1 + perToken[0..., 7, 0...]) + perToken[0..., 6, 0...],
-                    context: ctx * (1 + promptParts[1]) + promptParts[0], name: "attn2", layer: layer) * perToken[0..., 8, 0...]
-                let ff = try MLXNN.geluApproximate(linear(rms(hidden) * (1 + perToken[0..., 4, 0...]) + perToken[0..., 3, 0...],
+                hidden = try residual(hidden, attention(normModulate(hidden, scale: perToken[0..., 7, 0...], shift: perToken[0..., 6, 0...]),
+                    context: ctx * (1 + promptParts[1]) + promptParts[0], name: "attn2", layer: layer), gate: perToken[0..., 8, 0...])
+                let ff = try MLXNN.geluApproximate(linear(normModulate(hidden, scale: perToken[0..., 4, 0...], shift: perToken[0..., 3, 0...]),
                     "ff.net.0.proj", layer: layer))
-                hidden = try hidden + linear(ff, "ff.net.2", layer: layer) * perToken[0..., 5, 0...]
+                hidden = try residual(hidden, linear(ff, "ff.net.2", layer: layer), gate: perToken[0..., 5, 0...])
             }
             // Checked per segment, not per projection: NaN and Inf carry through to the hidden state.
             let finite = isFinite(hidden).all()
