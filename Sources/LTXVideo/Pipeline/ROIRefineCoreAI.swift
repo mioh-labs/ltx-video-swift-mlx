@@ -248,7 +248,8 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// self_attn_skip input and its perturbed layers are precisely its STG blocks.
     var supportsSelfAttentionSkip: Bool {
         if groups.isEmpty, nativeMXFP8 != nil {   // no Core AI blocks: the native layers perturb Self.stgBlocks themselves
-            return !Self.stgBlocks.isEmpty && Self.stgBlocks.allSatisfy { (0 ..< 48).contains($0) }
+            let count = nativeMXFP8?.layerCount ?? 48
+            return !Self.stgBlocks.isEmpty && Self.stgBlocks.allSatisfy { (0 ..< count).contains($0) }
         }
         return !Self.stgBlocks.isEmpty && zip(groups, layerGroups).allSatisfy { group, layers in
             let wanted = Set(layers).intersection(Self.stgBlocks)

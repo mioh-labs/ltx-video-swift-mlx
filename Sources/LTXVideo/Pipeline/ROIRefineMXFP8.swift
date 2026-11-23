@@ -90,12 +90,14 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         catalog = try JSONDecoder().decode(Catalog.self,
             from: Data(contentsOf: directory.appendingPathComponent("catalog.json")))
         guard catalog.format == "mioh-mxfp8-e4m3-k32-v1", catalog.loraSHA256.count == 64,
-              catalog.layers.count == 48,
+              (1 ... 48).contains(catalog.layers.count),
               catalog.layers.enumerated().allSatisfy({ $0.element.prefix == "layer\($0.offset)." }),
-              catalog.linears.count == 480,
-              Set(catalog.linears.map(\.name)).count == 480 else {
-            throw Self.fail("catalog must cover all 48 layers, ten distinct base projections each")
+              catalog.linears.count == 10 * catalog.layers.count,
+              Set(catalog.linears.map(\.name)).count == 10 * catalog.layers.count else {
+            throw Self.fail("catalog must cover 1...48 consecutive layers, ten distinct base projections each")
         }
+        layerCount = catalog.layers.count
+        referenceKV = Array(repeating: nil, count: layerCount)
         // Catalog paths must be relative and remain inside this portable pack.
         func resolved(_ path: String) throws -> URL {
             let value = directory.appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath()
@@ -170,7 +172,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             eval(Array(loaded.values))
             return loaded
         }
-        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, \(baked ? "LoRA baked in" : "separate LoRA"), Metal 4.1 + MLX; tile \(rowTile)x\(tile)\(rowsFirst ? ", row tiles first" : ""); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
+        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, \(catalog.layers.count) resident layers, \(baked ? "LoRA baked in" : "separate LoRA"), Metal 4.1 + MLX; tile \(rowTile)x\(tile)\(rowsFirst ? ", row tiles first" : ""); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
     }
 
     private func linear(_ x: MLXArray, _ name: String, layer: Int) throws -> MLXArray {
@@ -328,14 +330,16 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         case store(key: Int, target: Int)
         case use(key: Int, target: Int)
     }
-    private var referenceKV: [(k: MLXArray, v: MLXArray)?] = Array(repeating: nil, count: 48)
+    /// The layers of this pack: 48 for the full model, fewer for a pack whose layers were removed and retrained.
+    let layerCount: Int
+    private var referenceKV: [(k: MLXArray, v: MLXArray)?]
     private var referenceKVKey: Int?
     /// Measurement only (LTX_ROI_SKIP_LAYERS="5,8,11"): layers that are not run. Quality is not meant to hold.
     private let skippedLayers: Set<Int> = Set((ProcessInfo.processInfo.environment["LTX_ROI_SKIP_LAYERS"] ?? "")
         .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
     private var referenceKVRows = 0
     func releaseReferenceCache() {
-        referenceKV = Array(repeating: nil, count: 48)
+        referenceKV = Array(repeating: nil, count: layerCount)
         referenceKVKey = nil
         referenceKVRows = 0
     }
@@ -387,7 +391,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
              paired: Bool = false, skip: Bool = false, referenceCache: ReferenceCache? = nil) throws -> (MLXArray, MLXArray?) {
         let runStart = stamp()
         defer { record("run_wall", runStart); saveProfile() }
-        guard !stgBlocks.isEmpty, stgBlocks.allSatisfy({ (0..<48).contains($0) }) else {
+        guard !stgBlocks.isEmpty, stgBlocks.allSatisfy({ (0..<layerCount).contains($0) }) else {
             throw Self.fail("invalid STG blocks")
         }
         var cacheMode = paired || skip ? nil : referenceCache
@@ -445,11 +449,11 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         if paired {
             let branch = stgBlocks.min()!
             let common = try segment(x.asType(.bfloat16), 0..<branch, perturbed: false)
-            let conditional = try segment(common, branch..<48, perturbed: false)
-            let perturbed = try segment(common, branch..<48, perturbed: true)
+            let conditional = try segment(common, branch..<layerCount, perturbed: false)
+            let perturbed = try segment(common, branch..<layerCount, perturbed: true)
             return (conditional.asType(.float32), perturbed.asType(.float32))
         }
-        var result = try segment(x.asType(.bfloat16), 0..<48, perturbed: skip).asType(.float32)
+        var result = try segment(x.asType(.bfloat16), 0..<layerCount, perturbed: skip).asType(.float32)
         if case .use? = cacheMode {   // the reference rows are never drawn: their output is unused
             result = concatenated([result, MLXArray.zeros([totalRows - result.dim(0), result.dim(1)], dtype: .float32)], axis: 0)
         }
