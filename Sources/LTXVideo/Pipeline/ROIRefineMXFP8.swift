@@ -11,7 +11,8 @@ import MLXNN
 final class ROIRefineMXFP8: @unchecked Sendable {
     private struct Layer: Decodable { let prefix: String; let path: String }
     private struct Entry: Decodable { let name: String; let path: String; let n: Int; let k: Int }
-    private struct Catalog: Decodable { let format: String; let loraSHA256: String; let layers: [Layer]; let linears: [Entry] }
+    /// `baked`: the LoRA (loraSHA256) was added into the base weights before the MXFP8 quantisation, so the layers carry no adapter.
+    private struct Catalog: Decodable { let format: String; let loraSHA256: String; let baked: Bool?; let layers: [Layer]; let linears: [Entry] }
     private struct Projection {
         let n: Int, k: Int
         let packed: any MTLBuffer, scales: any MTLBuffer, bias: any MTLBuffer
@@ -135,12 +136,21 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                 bias: mapped(path.appendingPathComponent("bias.bin"), bytes: entry.n * 2))
         }
         self.projections = projections
+        let baked = catalog.baked == true
         weights = try catalog.layers.map { spec in
             let loaded = try loadArrays(url: resolved(spec.path).appendingPathComponent("rest.safetensors"))
-            // A missing adapter must never quietly become a base-only model.
+            // A missing adapter must never quietly become a base-only model: a pack either carries every adapter
+            // or says it is baked, and a baked pack must carry none (a stray one would be applied twice).
             for name in ["attn1.to_q", "attn1.to_k", "attn1.to_v", "attn1.to_out.0",
                          "attn2.to_q", "attn2.to_k", "attn2.to_v", "attn2.to_out.0",
                          "ff.net.0.proj", "ff.net.2"] {
+                if baked {
+                    guard projections[spec.prefix + name] != nil,
+                          loaded[name + ".lora_down"] == nil, loaded[name + ".lora_up"] == nil else {
+                        throw Self.fail("baked pack with a missing projection or a stray LoRA: \(spec.prefix + name)")
+                    }
+                    continue
+                }
                 guard projections[spec.prefix + name] != nil,
                       let down = loaded[name + ".lora_down"], let up = loaded[name + ".lora_up"],
                       down.ndim == 2, up.ndim == 2, down.dim(0) == up.dim(1),
@@ -160,7 +170,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             eval(Array(loaded.values))
             return loaded
         }
-        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, separate LoRA, Metal 4.1 + MLX; tile \(rowTile)x\(tile)\(rowsFirst ? ", row tiles first" : ""); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
+        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, \(baked ? "LoRA baked in" : "separate LoRA"), Metal 4.1 + MLX; tile \(rowTile)x\(tile)\(rowsFirst ? ", row tiles first" : ""); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
     }
 
     private func linear(_ x: MLXArray, _ name: String, layer: Int) throws -> MLXArray {
