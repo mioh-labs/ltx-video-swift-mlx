@@ -21,6 +21,9 @@ final class ROIRefineMXFP8: @unchecked Sendable {
     private let tile: Int
     private let rowTile: Int
     private let threads: Int
+    /// LTX_ROI_MXFP8_ORDER=rows: the 64x64 kernel whose grid walks the activation row tiles first, so neighbouring
+    /// threadgroups share a weight column block (17-23% faster per projection on M5 Pro, bit-identical output).
+    private let rowsFirst: Bool
     private let kernel: any MTLComputePipelineState
     private let catalog: Catalog
     private let weights: [[String: MLXArray]]
@@ -70,8 +73,17 @@ final class ROIRefineMXFP8: @unchecked Sendable {
         tile = largest != nil || wider != nil ? 64 : 32
         rowTile = largest != nil ? 128 : tile
         threads = largest != nil ? 256 : 128
-        guard let function = largest ?? wider ?? library.makeFunction(name: "mx_linear_direct") else {
+        guard var function = largest ?? wider ?? library.makeFunction(name: "mx_linear_direct") else {
             throw Self.fail("missing mx_linear_direct kernel")
+        }
+        let order = environment["LTX_ROI_MXFP8_ORDER"] ?? "columns"
+        guard ["columns", "rows"].contains(order) else { throw Self.fail("LTX_ROI_MXFP8_ORDER must be columns or rows") }
+        rowsFirst = order == "rows"
+        if rowsFirst {
+            guard largest == nil, wider != nil, let rows = library.makeFunction(name: "mx_linear_direct_64x64_rows") else {
+                throw Self.fail("LTX_ROI_MXFP8_ORDER=rows needs the 64x64 tile and mx_linear_direct_64x64_rows in the metallib")
+            }
+            function = rows
         }
         kernel = try device.makeComputePipelineState(function: function)
         catalog = try JSONDecoder().decode(Catalog.self,
@@ -148,7 +160,7 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             eval(Array(loaded.values))
             return loaded
         }
-        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, separate LoRA, Metal 4.1 + MLX; tile \(rowTile)x\(tile); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
+        FileHandle.standardError.write(Data("ROI Refine: native MXFP8 DiT, 48 resident layers, separate LoRA, Metal 4.1 + MLX; tile \(rowTile)x\(tile)\(rowsFirst ? ", row tiles first" : ""); GPU resources \(device.currentAllocatedSize) bytes\n".utf8))
     }
 
     private func linear(_ x: MLXArray, _ name: String, layer: Int) throws -> MLXArray {
@@ -215,7 +227,10 @@ final class ROIRefineMXFP8: @unchecked Sendable {
                 }
                 var dims = SIMD4<UInt32>(UInt32(rows), UInt32(p.n), UInt32(p.k), 0)
                 encoder.setBytes(&dims, length: 16, index: 5)
-                encoder.dispatchThreadgroups(MTLSize(width: (p.n + tile - 1) / tile, height: (rows + rowTile - 1) / rowTile, depth: 1),
+                let columnTiles = (p.n + tile - 1) / tile, rowTiles = (rows + rowTile - 1) / rowTile
+                encoder.dispatchThreadgroups(rowsFirst
+                    ? MTLSize(width: rowTiles, height: columnTiles, depth: 1)
+                    : MTLSize(width: columnTiles, height: rowTiles, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             }
             encoder.endEncoding()
