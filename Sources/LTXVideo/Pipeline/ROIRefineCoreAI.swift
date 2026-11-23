@@ -247,7 +247,10 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// Whether the groups perturb exactly `stgBlocks` in the STG pass: each group holding an STG block takes the
     /// self_attn_skip input and its perturbed layers are precisely its STG blocks.
     var supportsSelfAttentionSkip: Bool {
-        !Self.stgBlocks.isEmpty && zip(groups, layerGroups).allSatisfy { group, layers in
+        if groups.isEmpty, nativeMXFP8 != nil {   // no Core AI blocks: the native layers perturb Self.stgBlocks themselves
+            return !Self.stgBlocks.isEmpty && Self.stgBlocks.allSatisfy { (0 ..< 48).contains($0) }
+        }
+        return !Self.stgBlocks.isEmpty && zip(groups, layerGroups).allSatisfy { group, layers in
             let wanted = Set(layers).intersection(Self.stgBlocks)
             return wanted.isEmpty || (group.selfAttentionSkip && Set(group.selfAttentionSkipLayers) == wanted)
         }
@@ -293,6 +296,15 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let assets = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "aimodel" && $0.lastPathComponent.hasPrefix("group") }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if assets.isEmpty, nativeMXFP8 != nil {
+            // A native MXFP8 pack needs no Core AI blocks (every layer runs in ROIRefineMXFP8, whose catalog covers
+            // all 48): there is nothing to specialise, stream or retain.
+            specialization = SpecializationOptions(preferredComputeUnitKind: .gpu)
+            retainedGroupCount = 0
+            streamBatchSize = 0
+            groups = []
+            return
+        }
         guard !assets.isEmpty else {
             throw LTXError.invalidConfiguration("no Core AI DiT groups in \(directory.path)")
         }
@@ -428,9 +440,7 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         rope: (cosine: NDArray, sine: NDArray)? = nil
     ) async throws -> (conditional: MLXArray, perturbed: MLXArray) {
         guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
-        guard supportsSelfAttentionSkip,
-            let branch = layerGroups.firstIndex(where: { !Set($0).isDisjoint(with: Self.stgBlocks) })
-        else {
+        guard supportsSelfAttentionSkip else {
             throw LTXError.invalidConfiguration(
                 "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
                 + "--stg-blocks covering exactly those blocks")
@@ -447,6 +457,11 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         let start = Date()
         matchRetainedShape(x, shared: shared)
         if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, paired: true) { return (result.0, result.1!) }
+        guard let branch = layerGroups.firstIndex(where: { !Set($0).isDisjoint(with: Self.stgBlocks) }) else {
+            throw LTXError.invalidConfiguration(
+                "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
+                + "--stg-blocks covering exactly those blocks")
+        }
         let common = try await runGroups(0 ..< branch, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
                                          shared: shared, step: step, skipSelfAttention: false)
         let conditional: NDArray, perturbed: NDArray
