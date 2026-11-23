@@ -642,7 +642,10 @@ public final class ROIRefineSession: @unchecked Sendable {
                     tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start),
                     initialNoise: windowNoise(
                         seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
-                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)))
+                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)),
+                    keep: prunedFootprint(
+                        masks: masks, maskHeight: maskHeight, maskWidth: maskWidth, frames: start ..< start + real,
+                        windowFrames: window, label: "window \(number + 1) of \(starts.count)"))
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -734,7 +737,10 @@ public final class ROIRefineSession: @unchecked Sendable {
                     tokenMask: tokens, constants: constants, seed: seed,
                     initialNoise: windowNoise(
                         seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
-                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)))
+                        plane: (video.dim(1) / 32) * (video.dim(2) / 32)),
+                    keep: prunedFootprint(
+                        masks: masks, maskHeight: maskHeight, maskWidth: maskWidth, frames: start ..< start + real,
+                        windowFrames: window, label: "window \(number + 1) of \(starts.count)"))
                 timing.add(refined)
                 result = refined.frames[0 ..< real]
             } else {
@@ -1047,17 +1053,20 @@ public final class ROIRefineSession: @unchecked Sendable {
             batch: 1, channels: 128, frames: window, height: video.dim(1), width: video.dim(2))
         activate(constants)
         var states: [ROIDenoiseWindow?] = []
-        var weights: [MLXArray] = []   // (windowLatents, plane, 1): ramp x drawn
+        var weights: [MLXArray] = []   // (windowLatents, plane, 1): ramp x drawn (x kept)
         for (number, slot) in starts.enumerated() {
             let start = slot * 8
+            let windowRange = start ..< min(start + window, frames)
             let tokens = drawnTokens(
-                masks: masks, height: maskHeight, width: maskWidth,
-                frames: start ..< min(start + window, frames), windowFrames: window)
+                masks: masks, height: maskHeight, width: maskWidth, frames: windowRange, windowFrames: window)
             guard tokens.contains(where: { $0 > 0.5 }) else {
                 states.append(nil)
                 weights.append(MLXArray.zeros([windowLatents, plane, 1]))
                 continue
             }
+            let keep = prunedFootprint(
+                masks: masks, maskHeight: maskHeight, maskWidth: maskWidth, frames: windowRange,
+                windowFrames: window, label: "window \(number + 1) of \(starts.count)")
             let source = sourceScene[0..., 0..., slot ..< slot + windowLatents, 0..., 0...]
             let windowSource = MLXArray(source.asArray(Float.self), source.shape)
             let noise = ROIRefineInitialNoise(array: sceneNoise[slot ..< slot + windowLatents].reshaped([target, 128]))
@@ -1067,11 +1076,11 @@ public final class ROIRefineSession: @unchecked Sendable {
                 let windowReference = MLXArray(slice.asArray(Float.self), slice.shape)
                 states.append(try await pipeline.prepareROIDenoise(
                     source: windowSource, reference: windowReference, tokenMask: tokens, shape: shape,
-                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false))
+                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false, keep: keep))
             } else {
                 states.append(try await pipeline.prepareROIDenoise(
                     source: windowSource, tokenMask: tokens, shape: shape,
-                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false))
+                    constants: constants, seed: seed, initialTargetNoise: noise, allowPruning: false, keep: keep))
             }
             let before = number == 0 ? 0 : starts[number - 1] + windowLatents - slot
             let after = number == starts.count - 1 ? 0 : slot + windowLatents - starts[number + 1]
@@ -1079,9 +1088,19 @@ public final class ROIRefineSession: @unchecked Sendable {
                 min(1, before > 0 ? Float(j + 1) / Float(before + 1) : 1,
                     after > 0 ? Float(windowLatents - j) / Float(after + 1) : 1)
             }
+            let drawn = keep.map { keep in zip(tokens, keep).map { $0 > 0.5 && $1 ? Float(1) : 0 } } ?? tokens
             weights.append(MLXArray(ramp, [windowLatents, 1, 1])
-                * (MLXArray(tokens, [windowLatents, plane, 1]) .> 0.5).asType(.float32))
+                * (MLXArray(drawn, [windowLatents, plane, 1]) .> 0.5).asType(.float32))
             timing.refinedWindows += 1
+        }
+
+        // a window's target tokens (target, 128), its pruned ones back among the source tokens it left out
+        func targetTokens(_ state: ROIDenoiseWindow) -> MLXArray {
+            guard let subset = state.subset else { return state.latent[0 ..< target] }
+            let kept = subset.count / 2
+            var full = state.sourceTokens
+            full[MLXArray(Array(subset[0 ..< kept]))] = state.latent[0 ..< kept]
+            return full
         }
 
         // the weighted average of every drawn slot over the windows that draw it (zero weight where none does)
@@ -1092,7 +1111,7 @@ public final class ROIRefineSession: @unchecked Sendable {
                 guard let state = states[number] else { continue }
                 let range = slot ..< slot + windowLatents
                 let w = weights[number]
-                sum[range] = sum[range] + state.latent[0 ..< target].reshaped([windowLatents, plane, 128]) * w
+                sum[range] = sum[range] + targetTokens(state).reshaped([windowLatents, plane, 128]) * w
                 weight[range] = weight[range] + w
             }
             return (sum / MLX.maximum(weight, 1e-6), weight)
@@ -1107,9 +1126,16 @@ public final class ROIRefineSession: @unchecked Sendable {
             MLX.eval(mean.sum, mean.weight)
             for (number, slot) in starts.enumerated() {
                 guard var state = states[number] else { continue }
-                let own = state.latent[0 ..< target].reshaped([windowLatents, plane, 128])
+                let own = targetTokens(state).reshaped([windowLatents, plane, 128])
                 let shared = MLX.where(weights[number] .> 0, mean.sum[slot ..< slot + windowLatents], own)
-                state.latent = MLX.concatenated([shared.reshaped([target, 128]), state.latent[target...]], axis: 0)
+                    .reshaped([target, 128])
+                if let subset = state.subset {
+                    let kept = subset.count / 2
+                    state.latent = MLX.concatenated(
+                        [shared[MLXArray(Array(subset[0 ..< kept]))], state.latent[kept...]], axis: 0)
+                } else {
+                    state.latent = MLX.concatenated([shared, state.latent[target...]], axis: 0)
+                }
                 MLX.eval(state.latent)
                 states[number] = state
             }
@@ -1241,6 +1267,80 @@ public final class ROIRefineSession: @unchecked Sendable {
         return (0 ..< latentFrames).flatMap { _ in draw }
     }
 
+    /// LTX_ROI_PRUNE_MARGIN=k (MXFP8 only): the target tokens a window's DiT sees, those within k latent cells of the
+    /// window's mosaic condition (its mosaic grown `maskGrowPixels`), the same cells in every latent frame; their
+    /// reference tokens go with them. A redrawing pack still draws every token it sees; the ones left out keep the
+    /// source, beyond the reach of the paste. Nil (every token) when off or when the footprint is the whole plane.
+    private func prunedFootprint(
+        masks: [Float], maskHeight: Int, maskWidth: Int, frames: Range<Int>, windowFrames: Int, label: String
+    ) -> [Bool]? {
+        guard dit.usesNativeMXFP8,
+            let margin = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init), margin >= 0
+        else { return nil }
+        let height = maskHeight / 16, width = maskWidth / 16, plane = height * width
+        let latentFrames = (windowFrames - 1) / 8 + 1
+        var keep: [Bool]
+        if ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_TIGHT"] == "1" {
+            // per latent frame: the cells its own frames' mosaic touches (latent 0 = frame 0, latent i = frames
+            // 8i-7 ... 8i), not grown, then grown `margin` cells; padded frames repeat the last real one
+            let maskPlane = maskHeight * maskWidth
+            // The decoder mixes neighbouring latent frames and the paste's mask is steadied over time, so each latent
+            // frame also takes its neighbours' frames (LTX_ROI_PRUNE_REACH latent frames each way, default 1):
+            // without them the source mosaic showed through as vertical streaks at the paste's edge.
+            let reach = ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_REACH"].flatMap(Int.init) ?? 1
+            keep = (0 ..< latentFrames).flatMap { latent -> [Bool] in
+                let first = max(0, 8 * (latent - reach) - 7), last = 8 * (latent + reach)
+                var touched = [Float](repeating: 0, count: plane)
+                for offset in first ... min(last, max(first, frames.count - 1)) {
+                    let frame = frames.lowerBound + min(offset, frames.count - 1)
+                    let base = frame * maskPlane
+                    for y in 0 ..< maskHeight {
+                        for x in 0 ..< maskWidth where masks[base + y * maskWidth + x] > 0.5 {
+                            touched[(y / 16) * width + x / 16] = 1
+                        }
+                    }
+                }
+                return Self.grownCells(touched, height: height, width: width, margin: margin)
+            }
+        } else {
+            let mosaic = Self.tokenMask(
+                masks: masks, height: maskHeight, width: maskWidth, frames: frames, windowFrames: windowFrames)
+            let footprint = Self.grownCells(Array(mosaic[0 ..< plane]), height: height, width: width, margin: margin)
+            keep = (0 ..< latentFrames).flatMap { _ in footprint }
+        }
+        // the MXFP8 projections take row counts in multiples of 32: round up with the cells next to the footprint
+        var kept = keep.filter { $0 }.count
+        let wanted = min(keep.count, (kept + 31) / 32 * 32)
+        while kept < wanted {
+            var ring: [Int] = []
+            for index in keep.indices where !keep[index] {
+                let cell = index % plane, y = cell / width, x = cell % width
+                let touches = (y > 0 && keep[index - width]) || (y + 1 < height && keep[index + width])
+                    || (x > 0 && keep[index - 1]) || (x + 1 < width && keep[index + 1])
+                if touches { ring.append(index) }
+            }
+            if ring.isEmpty { ring = keep.indices.filter { !keep[$0] } }
+            for index in ring.prefix(wanted - kept) { keep[index] = true }
+            kept = keep.filter { $0 }.count
+        }
+        FileHandle.standardError.write(Data(
+            "ROI Refine: \(label) keeps \(kept) of \(keep.count) target tokens (prune margin \(margin))\n".utf8))
+        return kept < keep.count ? keep : nil
+    }
+
+    /// The cells of a `height` x `width` latent plane within `margin` cells (square reach) of a set cell of `cells`.
+    static func grownCells(_ cells: [Float], height: Int, width: Int, margin: Int) -> [Bool] {
+        var grown = [Bool](repeating: false, count: height * width)
+        for y in 0 ..< height {
+            for x in 0 ..< width where cells[y * width + x] > 0.5 {
+                for yy in max(0, y - margin) ... min(height - 1, y + margin) {
+                    for xx in max(0, x - margin) ... min(width - 1, x + margin) { grown[yy * width + xx] = true }
+                }
+            }
+        }
+        return grown
+    }
+
     /// A window of a (frames, height, width, 3) scene as (1, 3, 33, height, width), the last frame repeated past
     /// the scene's end.
     private static func windowClip(_ scene: MLXArray, start: Int, real: Int) -> MLXArray {
@@ -1255,7 +1355,7 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// `reference` (same layout): the appended reference when it differs from the clip (the structure guide).
     private func refineWindow(
         clip: MLXArray, reference: MLXArray? = nil, injection: MLXArray? = nil, tokenMask: [Float],
-        constants: ROIRefineConstants, seed: UInt64, initialNoise: ROIRefineInitialNoise? = nil
+        constants: ROIRefineConstants, seed: UInt64, initialNoise: ROIRefineInitialNoise? = nil, keep: [Bool]? = nil
     ) async throws -> ROIRefineWindowResult {
         let shape = VideoLatentShape.fromPixelDimensions(
             batch: 1, channels: 128, frames: clip.dim(2), height: clip.dim(3), width: clip.dim(4))
@@ -1319,7 +1419,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             Self.handOver(injection)
             latent = try await pipeline.denoiseROI(
                 source: source, reference: referenceLatent, tokenMask: tokenMask, shape: shape,
-                constants: constants, dit: dit, seed: seed, initialTargetNoise: initialNoise)
+                constants: constants, dit: dit, seed: seed, initialTargetNoise: initialNoise, keep: keep)
             MLX.eval(latent)
         }
         let denoise = Date().timeIntervalSince(denoiseStart)

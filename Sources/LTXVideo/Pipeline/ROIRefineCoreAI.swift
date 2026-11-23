@@ -897,11 +897,11 @@ extension LTXPipeline {
     func denoiseROI(
         source: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], shape: VideoLatentShape,
         constants: ROIRefineConstants, dit: CoreAIDiTGroups, seed: UInt64,
-        initialTargetNoise: ROIRefineInitialNoise? = nil
+        initialTargetNoise: ROIRefineInitialNoise? = nil, keep: [Bool]? = nil
     ) async throws -> MLXArray {
         var window = try prepareROIDenoise(
             source: source, reference: reference, tokenMask: tokenMask, shape: shape, constants: constants,
-            seed: seed, initialTargetNoise: initialTargetNoise)
+            seed: seed, initialTargetNoise: initialTargetNoise, keep: keep)
         if ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_CACHE"] == "1" {
             window.referenceCacheKey = Int.random(in: 1 ..< Int.max)
         }
@@ -917,7 +917,7 @@ extension LTXPipeline {
     func prepareROIDenoise(
         source: MLXArray, reference: MLXArray? = nil, tokenMask: [Float], shape: VideoLatentShape,
         constants: ROIRefineConstants, seed: UInt64, initialTargetNoise: ROIRefineInitialNoise? = nil,
-        allowPruning: Bool = true
+        allowPruning: Bool = true, keep: [Bool]? = nil
     ) throws -> ROIDenoiseWindow {
         let target = shape.frames * shape.height * shape.width
         // Opt-in control experiment (LTX_ROI_REFERENCE_DOWNSCALE=2 with LTX_ROI_REFERENCE_ROPE): the reference latent is
@@ -973,9 +973,27 @@ extension LTXPipeline {
             rope = (NDArray(scalars: cosine.asType(.float32).asArray(Float.self), shape: cosine.shape),
                     NDArray(scalars: sine.asType(.float32).asArray(Float.self), shape: sine.shape))
         }
-        let margin = allowPruning && !downscaledReference
+        let margin = allowPruning && !downscaledReference && keep == nil
             ? ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1 : -1
-        if margin >= 0 {
+        if let keep, !downscaledReference {
+            // The caller's footprint (the averaged windows near the mosaic): the other target tokens and their
+            // reference tokens leave the DiT altogether and the caller keeps the source there.
+            guard keep.count == target else {
+                throw LTXError.invalidConfiguration("keep footprint has \(keep.count) tokens, not \(target)")
+            }
+            let kept = keep.indices.filter { keep[$0] }.map(Int32.init)
+            if !kept.isEmpty, kept.count < target {
+                let indices = kept + kept.map { $0 + Int32(target) }
+                subset = indices
+                let gather = MLXArray(indices)
+                clean = clean[gather]
+                draw = draw[gather]
+                noise = noise[gather]
+                let cosine = constants["rope_cosine"][0..., gather], sine = constants["rope_sine"][0..., gather]
+                rope = (NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
+                        NDArray(scalars: sine.asArray(Float.self), shape: sine.shape))
+            }
+        } else if margin >= 0 {
             // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
             // margin. The kept continuation frames have no drawn tokens of their own, and dropping them would cut
             // the window off from the previous window's detail.
