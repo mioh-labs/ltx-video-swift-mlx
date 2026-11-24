@@ -206,6 +206,11 @@ public final class ROIRefineSession: @unchecked Sendable {
         let manifestURL = pack.appendingPathComponent("roi-refine-pack.json")
         let manifest = try JSONSerialization.jsonObject(
             with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
+        // A pack with layers removed names its STG block (the new index); the environment variable still wins.
+        if ProcessInfo.processInfo.environment["LTX_ROI_STG_BLOCKS"] == nil,
+           let blocks = manifest["stgBlocks"] as? [Int], !blocks.isEmpty {
+            setenv("LTX_ROI_STG_BLOCKS", blocks.map(String.init).joined(separator: ","), 1)
+        }
         promptEmbeddingSHA256 = manifest["promptEmbeddingSHA256"] as? String
         compositeReference = manifest["reference"] as? String == "composite"
         mosaicReference = manifest["reference"] as? String == "mosaic"
