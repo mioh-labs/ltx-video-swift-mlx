@@ -30,6 +30,8 @@ final class ROIRefineMXFP8: @unchecked Sendable {
     private let weights: [[String: MLXArray]]
     private let projections: [String: Projection]
     private let profilePath = ProcessInfo.processInfo.environment["LTX_ROI_MXFP8_PROFILE"]
+    /// Experiment: the reference rows go through this many layers only (nil: all layers).
+    static let referenceLayers = ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_LAYERS"].flatMap(Int.init)
     private var profile: [String: Double] = [:]
     private var profileCalls = 0
     private var profileRuns = 0
@@ -452,6 +454,45 @@ final class ROIRefineMXFP8: @unchecked Sendable {
             let conditional = try segment(common, branch..<layerCount, perturbed: false)
             let perturbed = try segment(common, branch..<layerCount, perturbed: true)
             return (conditional.asType(.float32), perturbed.asType(.float32))
+        }
+        // the same layers as `segment` on given rows (no cache, no STG pairing)
+        func segmentRows(_ start: MLXArray, _ range: Range<Int>, rows: MLXArray, c: MLXArray, s: MLXArray,
+                         perturbed: Bool) throws -> MLXArray {
+            var hidden = start
+            for layer in range {
+                try Task.checkCancellation()
+                if skippedLayers.contains(layer) { continue }
+                let w = weights[layer]
+                guard let table = w["scale_shift_table"], let prompt = w["prompt_scale_shift_table"] else {
+                    throw Self.fail("missing modulation tables")
+                }
+                let ada = (table.asType(.float32).expandedDimensions(axis: 0) + m.asType(.float32)).asType(hidden.dtype)
+                let perToken = matmul(rows, ada.reshaped([ada.dim(0), -1])).reshaped([-1, 9, 4096])
+                let normalized = normModulate(hidden, scale: perToken[0..., 1, 0...], shift: perToken[0..., 0, 0...])
+                hidden = try residual(hidden, attention(normalized, context: normalized, name: "attn1", layer: layer,
+                    cosine: c, sine: s, skip: perturbed && stgBlocks.contains(layer), cacheMode: nil), gate: perToken[0..., 2, 0...])
+                let promptParts = (prompt + pm).split(parts: 2, axis: 0).map { $0.squeezed(axis: 0) }
+                hidden = try residual(hidden, attention(normModulate(hidden, scale: perToken[0..., 7, 0...], shift: perToken[0..., 6, 0...]),
+                    context: ctx * (1 + promptParts[1]) + promptParts[0], name: "attn2", layer: layer), gate: perToken[0..., 8, 0...])
+                let ff = try MLXNN.geluApproximate(linear(normModulate(hidden, scale: perToken[0..., 4, 0...], shift: perToken[0..., 3, 0...]),
+                    "ff.net.0.proj", layer: layer))
+                hidden = try residual(hidden, linear(ff, "ff.net.2", layer: layer), gate: perToken[0..., 5, 0...])
+            }
+            let finite = isFinite(hidden).all()
+            eval(hidden, finite)
+            guard finite.item(Bool.self) else { throw Self.fail("nonfinite hidden state") }
+            return hidden
+        }
+        // Experiment (LTX_ROI_REFERENCE_LAYERS=N): the reference rows (the second half) go through the first N layers
+        // only; the later layers run on the target rows alone. Untrained: the later layers no longer see the reference.
+        if cacheMode.map({ _ in false }) ?? true, !paired, let limit = Self.referenceLayers, limit > 0, limit < layerCount,
+           totalRows % 2 == 0 {
+            let half = totalRows / 2
+            let early = try segmentRows(x.asType(.bfloat16), 0..<limit, rows: rows, c: c, s: s, perturbed: skip)
+            let late = try segmentRows(early[0 ..< half], limit..<layerCount, rows: rows[0 ..< half],
+                                       c: c[0..., 0 ..< half, 0...], s: s[0..., 0 ..< half, 0...], perturbed: skip)
+            return (concatenated([late.asType(.float32),
+                                  MLXArray.zeros([totalRows - half, late.dim(1)], dtype: .float32)], axis: 0), nil)
         }
         var result = try segment(x.asType(.bfloat16), 0..<layerCount, perturbed: skip).asType(.float32)
         if case .use? = cacheMode {   // the reference rows are never drawn: their output is unused

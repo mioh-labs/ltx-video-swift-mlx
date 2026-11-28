@@ -90,6 +90,12 @@ public final class ROIRefineSession: @unchecked Sendable {
     /// last few frames fit in it, they are not drawn by another full long window. LTX_ROI_TAIL_WINDOW=0 turns it off.
     static let tailWindowFrames = 33
     static let tailWindowEnabled = ProcessInfo.processInfo.environment["LTX_ROI_TAIL_WINDOW"] != "0"
+    /// A scene shorter than `windowFrames` is drawn in the shortest window that holds it (8n + 1 frames, at least 9),
+    /// as BasicVSR++ takes clips of any length, instead of a full window padded with its last frame.
+    /// LTX_ROI_VARIABLE_WINDOW=0 pads to the full window as before. MXFP8 packs only.
+    static let variableWindowEnabled = ProcessInfo.processInfo.environment["LTX_ROI_VARIABLE_WINDOW"] != "0"
+    /// The window length the scene being drawn uses (`windowFrames`, or less for a short scene).
+    private var sceneWindowFrames = ROIRefineSession.windowFrames
     /// Minimum overlap between neighbouring windows; the windows are then spread evenly over the scene.
     public static let windowOverlap = 4
     /// How far a window's drawn region reaches past its mosaic union, in canvas pixels. Real detections sit inside
@@ -214,6 +220,13 @@ public final class ROIRefineSession: @unchecked Sendable {
         promptEmbeddingSHA256 = manifest["promptEmbeddingSHA256"] as? String
         compositeReference = manifest["reference"] as? String == "composite"
         mosaicReference = manifest["reference"] as? String == "mosaic"
+        if let fused = manifest["fusedReference"] as? [String: Any] {
+            guard let file = fused["injector"] as? String, manifest["reference"] as? String == "mosaic" else {
+                throw LTXError.invalidConfiguration("fusedReference needs an injector file and a mosaic reference")
+            }
+            try ROIFusedReference.load(pack.appendingPathComponent(file))
+            FileHandle.standardError.write(Data("roi-refine: fused reference (mosaic latent added to the drawn tokens, no reference tokens)\n".utf8))
+        }
         if let injection = manifest["mapInjection"] as? [String: Any] {
             guard let edgeNet = injection["edgeNet"] as? String, let injector = injection["injector"] as? String else {
                 throw LTXError.invalidConfiguration("mapInjection needs edgeNet and injector file names")
@@ -373,8 +386,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         let value = try constants[key] ?? ROIRefineConstants(
             path: key, expectedPromptSHA256: promptEmbeddingSHA256)
         constants[key] = value
-        activate(value)
-        return value
+        return value   // the caller activates the set it draws with (a scene asks for up to three sets)
     }
 
     /// Hands `value`'s prompt context and RoPE to the DiT groups unless they already hold them.
@@ -424,9 +436,14 @@ public final class ROIRefineSession: @unchecked Sendable {
             return guideSide
         }
         let canvas = windowCanvas(cropSide: cropSide, aspect: aspect, maximumSide: maximumWindowSide)
+        let sceneWindow = Self.variableWindowEnabled && dit.usesNativeMXFP8 && frames < Self.windowFrames
+            ? max(9, (frames + 6) / 8 * 8 + 1) : Self.windowFrames
+        sceneWindowFrames = sceneWindow
+        defer { sceneWindowFrames = Self.windowFrames }
         let scheduled = try constants(fps: fps, canvas: canvas).scheduled(steps: steps)
-        let constants = try preserveRestoration
-            ? scheduled.preservingRestoration(maximumSigma: maximumNoiseSigma) : scheduled
+        let constants = try (preserveRestoration
+            ? scheduled.preservingRestoration(maximumSigma: maximumNoiseSigma) : scheduled).windowed(frames: sceneWindow)
+        Self.logStage("prepare: constants", since: prepareStart)
         // the short window that may finish a scene of long windows (nil when the pack has no 33-frame constants)
         let tailConstants: ROIRefineConstants? = Self.tailWindowEnabled && Self.windowFrames > Self.tailWindowFrames
             ? try? {
@@ -434,7 +451,9 @@ public final class ROIRefineSession: @unchecked Sendable {
                 return try preserveRestoration ? tail.preservingRestoration(maximumSigma: maximumNoiseSigma) : tail
             }()
             : nil
+        Self.logStage("prepare: tail constants", since: prepareStart)
         activate(constants)
+        Self.logStage("prepare: activate", since: prepareStart)
         // (frames, 3, side, side) -> (frames, canvas height, canvas width, 3) in -1...1; masks at half
         // the canvas (token = 16 px)
         let small = MLXArray(restored, [frames, 3, side, side]).asType(.float32)
@@ -498,7 +517,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             ).transposed(0, 2, 3, 1) * 2 - 1
         }
         FileHandle.standardError.write(Data(
-            "ROI Refine: mode=\(preserveRestoration ? "preserve-restoration" : "redraw") guide=\(reference == nil ? "off" : "on") initial_sigma=\(constants.sigmas[0]) effective_steps=\(constants.sigmas.count - 1) requested_steps=\(steps ?? ROIRefineConstants.defaultSteps)\n".utf8))
+            "ROI Refine: mode=\(preserveRestoration ? "preserve-restoration" : "redraw") guide=\(reference == nil ? "off" : "on") window=\(sceneWindow) initial_sigma=\(constants.sigmas[0]) effective_steps=\(constants.sigmas.count - 1) requested_steps=\(steps ?? ROIRefineConstants.defaultSteps)\n".utf8))
         MLX.eval(video)
         if let reference { MLX.eval(reference) }
 
@@ -557,7 +576,7 @@ public final class ROIRefineSession: @unchecked Sendable {
             try Self.dumpFrames(windows.frames, to: scene.appendingPathComponent("canvas.rgb"))
             try Self.dumpJSON([
                 "frames": frames, "height": canvas.height, "width": canvas.width, "aspect": aspect, "fps": fps,
-                "outputSide": outputSide, "window": Self.windowFrames, "overlap": Self.windowOverlap,
+                "outputSide": outputSide, "window": sceneWindow, "overlap": Self.windowOverlap,
             ], to: scene.appendingPathComponent("scene.json"))
         }
         let composeStart = Date()
@@ -613,7 +632,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         constants: ROIRefineConstants, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
-        let window = Self.windowFrames
+        let window = sceneWindowFrames
         let output = ROIRefineCanvas(width: video.dim(2), height: video.dim(1))
         var starts = [0]
         if frames > window {
@@ -638,11 +657,11 @@ public final class ROIRefineSession: @unchecked Sendable {
             let result: MLXArray
             if tokens.contains(where: { $0 > 0.5 }) {
                 let injectionStart = Date()
-                let injected = try await injectionLatent { Self.windowClip($0, start: start, real: real) }
+                let injected = try await injectionLatent { Self.windowClip($0, start: start, real: real, window: window) }
                 Self.logStage("map injection encode", since: injectionStart)
                 let refined = try await refineWindow(
                     clip: clip.transposed(3, 0, 1, 2)[.newAxis],
-                    reference: reference.map { Self.windowClip($0, start: start, real: real) },
+                    reference: reference.map { Self.windowClip($0, start: start, real: real, window: window) },
                     injection: injected,
                     tokenMask: tokens, constants: constants, seed: seed &+ UInt64(start),
                     initialNoise: windowNoise(
@@ -704,7 +723,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         constants: ROIRefineConstants, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
-        let window = Self.windowFrames
+        let window = sceneWindowFrames
         let output = ROIRefineCanvas(width: video.dim(2), height: video.dim(1))
         let condition = Self.conditionFrames
         let keptLatents = (condition - 1) / 8 + 1
@@ -737,8 +756,8 @@ public final class ROIRefineSession: @unchecked Sendable {
                 // the reference keeps the guide's own frames; only the clean context continues the previous window
                 let refined = try await refineWindow(
                     clip: clip.transposed(3, 0, 1, 2)[.newAxis],
-                    reference: reference.map { Self.windowClip($0, start: start, real: real) },
-                    injection: try await injectionLatent { Self.windowClip($0, start: start, real: real) },
+                    reference: reference.map { Self.windowClip($0, start: start, real: real, window: window) },
+                    injection: try await injectionLatent { Self.windowClip($0, start: start, real: real, window: window) },
                     tokenMask: tokens, constants: constants, seed: seed,
                     initialNoise: windowNoise(
                         seed: seed, slot: start / 8, count: (window - 1) / 8 + 1,
@@ -776,7 +795,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         constants: ROIRefineConstants, tailConstants: ROIRefineConstants? = nil, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
-        let window = Self.windowFrames
+        let window = sceneWindowFrames
         let condition = Self.conditionFrames
         let keptLatents = (condition - 1) / 8 + 1
         let step = window - condition
@@ -843,7 +862,8 @@ public final class ROIRefineSession: @unchecked Sendable {
         } else {
             referenceScene = nil
         }
-        let injectionScene = try await injectionLatent { map in
+        let fusedInjection = ROIFusedReference.injection(referenceScene)
+        let injectionScene = fusedInjection != nil ? fusedInjection : try await injectionLatent { map in
             (paddedFrames == frames ? map : MLX.concatenated([
                 map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
             ])).transposed(3, 0, 1, 2)[.newAxis]
@@ -997,7 +1017,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         constants: ROIRefineConstants, seed: UInt64
     ) async throws -> ROIRefineWindowsResult {
         let operationStart = Date()
-        let window = Self.windowFrames
+        let window = sceneWindowFrames
         let windowLatents = (window - 1) / 8 + 1, hopLatents = Self.windowHop / 8
         let paddedFrames = ((frames - 1 + 7) / 8) * 8 + 1
         let totalLatents = (paddedFrames - 1) / 8 + 1
@@ -1029,7 +1049,8 @@ public final class ROIRefineSession: @unchecked Sendable {
                 ? sourceScene   // identical frames: one encode serves both
                 : try await encodeScene(scaled)
         }
-        let injectionScene = try await injectionLatent { map in
+        let fusedInjection = ROIFusedReference.injection(referenceScene)
+        let injectionScene = fusedInjection != nil ? fusedInjection : try await injectionLatent { map in
             (paddedFrames == frames ? map : MLX.concatenated([
                 map, MLX.repeated(map[(frames - 1) ..< frames], count: paddedFrames - frames, axis: 0),
             ])).transposed(3, 0, 1, 2)[.newAxis]
@@ -1047,9 +1068,10 @@ public final class ROIRefineSession: @unchecked Sendable {
             MLXRandom.seed(seed)
             independentScene = MLXRandom.normal([2 * totalLatents * plane, 128])
         }
+        // a time line already carries the correlation (roiTimelineNoise)
         let sceneNoise = roiTemporalNoise(
             independentScene, frames: totalLatents,
-            height: latentHeight, width: latentWidth, correlation: correlation
+            height: latentHeight, width: latentWidth, correlation: sceneNoiseBaseLatent == nil ? correlation : 0
         )[0 ..< totalLatents * plane].reshaped([totalLatents, plane, 128])
         MLX.eval(sceneNoise)
 
@@ -1102,7 +1124,7 @@ public final class ROIRefineSession: @unchecked Sendable {
         // a window's target tokens (target, 128), its pruned ones back among the source tokens it left out
         func targetTokens(_ state: ROIDenoiseWindow) -> MLXArray {
             guard let subset = state.subset else { return state.latent[0 ..< target] }
-            let kept = subset.count / 2
+            let kept = state.targetRows ?? subset.count / 2
             var full = state.sourceTokens
             full[MLXArray(Array(subset[0 ..< kept]))] = state.latent[0 ..< kept]
             return full
@@ -1135,7 +1157,7 @@ public final class ROIRefineSession: @unchecked Sendable {
                 let shared = MLX.where(weights[number] .> 0, mean.sum[slot ..< slot + windowLatents], own)
                     .reshaped([target, 128])
                 if let subset = state.subset {
-                    let kept = subset.count / 2
+                    let kept = state.targetRows ?? subset.count / 2
                     state.latent = MLX.concatenated(
                         [shared[MLXArray(Array(subset[0 ..< kept]))], state.latent[kept...]], axis: 0)
                 } else {
@@ -1186,10 +1208,10 @@ public final class ROIRefineSession: @unchecked Sendable {
 
     /// `tokenMask`, or for a composite-reference pack every token once the window has any mosaic.
     private func drawnTokens(
-        masks: [Float], height: Int, width: Int, frames: Range<Int>, windowFrames: Int = ROIRefineSession.windowFrames
+        masks: [Float], height: Int, width: Int, frames: Range<Int>, windowFrames: Int? = nil
     ) -> [Float] {
         let tokens = Self.tokenMask(masks: masks, height: height, width: width, frames: frames,
-                                    windowFrames: windowFrames)
+                                    windowFrames: windowFrames ?? sceneWindowFrames)
         return (compositeReference || mosaicReference) && !preserveRestorationActive && tokens.contains(where: { $0 > 0.5 })
             ? [Float](repeating: 1, count: tokens.count) : tokens
     }
@@ -1348,10 +1370,10 @@ public final class ROIRefineSession: @unchecked Sendable {
 
     /// A window of a (frames, height, width, 3) scene as (1, 3, 33, height, width), the last frame repeated past
     /// the scene's end.
-    private static func windowClip(_ scene: MLXArray, start: Int, real: Int) -> MLXArray {
+    private static func windowClip(_ scene: MLXArray, start: Int, real: Int, window: Int) -> MLXArray {
         var clip = scene[start ..< start + real]
-        if real < windowFrames {
-            clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: windowFrames - real, axis: 0)])
+        if real < window {
+            clip = MLX.concatenated([clip, MLX.repeated(clip[(real - 1) ..< real], count: window - real, axis: 0)])
         }
         return clip.transposed(3, 0, 1, 2)[.newAxis]
     }
@@ -1390,9 +1412,11 @@ public final class ROIRefineSession: @unchecked Sendable {
         }
         let source: MLXArray
         let encodeStart = Date()
+        if ProcessInfo.processInfo.environment["LTX_ROI_MEMORY_LOG"] == "1" { GPU.resetPeakMemory() }
         source = try await pipeline.encodeVideoLatents(frames: vaeType.map { clip.asType($0) } ?? clip)
             .asType(.float32)
         MLX.eval(source)
+        roiLogMemory("encode")
         var referenceLatent: MLXArray? = nil
         if var reference {
             if ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_DOWNSCALE"] == "2" {   // (1, 3, F, H, W)

@@ -8,6 +8,10 @@ final class ROIEncoderWinogradTensorOps {
     let device:any MTLDevice,queue:any MTLCommandQueue
     let wt:any MTLComputePipelineState,inp:any MTLComputePipelineState,outp:any MTLComputePipelineState
     let mm:any MTLComputePipelineState,add:any MTLComputePipelineState
+    /// The output transform that adds a later temporal tap straight into the result (encoder_wino_out_acc), so the
+    /// tap needs no temporary tensor of the full output size (508 MB for 121 frames, 128 channels at 128 px) and no
+    /// separate add pass. Nil with an older library or LTX_ENCODER_WINO_FUSED_OUT=0: the term tensor and the add.
+    let outAcc:(any MTLComputePipelineState)?
     private var sources:[ObjectIdentifier:(MLXArray,MLXArray)]=[:]
     private var filters:[ObjectIdentifier:[any MTLBuffer]]=[:]
     private var work:[String:(Int,any MTLBuffer)]=[:]
@@ -19,6 +23,9 @@ final class ROIEncoderWinogradTensorOps {
         outp=try device.makeComputePipelineState(function:lib.makeFunction(name:"winograd_conv_2d_output_transform_bfloat16_bo32")!)
         mm=try device.makeComputePipelineState(function:custom.makeFunction(name:"encoder_wino_mm")!)
         add=try device.makeComputePipelineState(function:custom.makeFunction(name:"encoder_wino_add")!)
+        let gpu=device
+        outAcc=ProcessInfo.processInfo.environment["LTX_ENCODER_WINO_FUSED_OUT"]=="0" ? nil
+            : try custom.makeFunction(name:"encoder_wino_out_acc").map { try gpu.makeComputePipelineState(function:$0) }
     }
     private func buffer(_ key:String,_ bytes:Int)->any MTLBuffer {
         if let hit=work[key],hit.0>=bytes {return hit.1}
@@ -43,10 +50,11 @@ final class ROIEncoderWinogradTensorOps {
         let packed:MLXArray
         if let hit=sources[key]{packed=hit.1}
         else {packed=owner.weight.transposed(2,0,3,4,1).contiguous();eval(packed);sources[key]=(owner.weight,packed)}
-        let result=MLXArray.zeros([t,h,w,o],dtype:.uint16),term=MLXArray.zeros([t,h,w,o],dtype:.uint16)
-        eval(input,result,term)
+        let result=MLXArray.zeros([t,h,w,o],dtype:.uint16)
+        let term:MLXArray?=outAcc==nil ? MLXArray.zeros([t,h,w,o],dtype:.uint16) : nil
+        if let term {eval(input,result,term)} else {eval(input,result)}
         let ib=input.asMTLBuffer(device:device,noCopy:true)!,wb=packed.asMTLBuffer(device:device,noCopy:true)!
-        let rb=result.asMTLBuffer(device:device,noCopy:true)!,tb=term.asMTLBuffer(device:device,noCopy:true)!
+        let rb=result.asMTLBuffer(device:device,noCopy:true)!,tb=term.map {$0.asMTLBuffer(device:device,noCopy:true)!}
         let ix=buffer("input",64*inputTiles*c*2),ox=buffer("output",64*tiles*o*2)
         let fwBytes=64*c*o*2,cache=c<=256 && o<=256
         let fw:[any MTLBuffer];let newFilter:Bool
@@ -71,10 +79,11 @@ final class ROIEncoderWinogradTensorOps {
             e.setComputePipelineState(mm);e.setBuffer(ix,offset:tap*frameTiles*c*2,index:0);e.setBuffer(fw[tap],offset:0,index:1);e.setBuffer(ox,offset:0,index:2)
             var dims=SIMD4<UInt32>(UInt32(tiles),UInt32(o),UInt32(c),UInt32(inputTiles));e.setBytes(&dims,length:16,index:3)
             e.dispatchThreadgroups(MTLSize(width:(o+63)/64,height:(tiles+63)/64,depth:64),threadsPerThreadgroup:MTLSize(width:128,height:1,depth:1));e.memoryBarrier(scope:.buffers)
-            e.setComputePipelineState(outp);e.setBuffer(ox,offset:0,index:0);e.setBuffer(tap==0 ? rb:tb,offset:0,index:1)
+            let fused=tap>0 ? outAcc : nil   // tap 0 stores; later taps add in place when the library has the kernel
+            e.setComputePipelineState(fused ?? outp);e.setBuffer(ox,offset:0,index:0);e.setBuffer(tap==0 || fused != nil ? rb:tb!,offset:0,index:1)
             p.withUnsafeBytes{e.setBytes($0.baseAddress!,length:$0.count,index:2)}
             e.dispatchThreadgroups(MTLSize(width:nw,height:nh,depth:t),threadsPerThreadgroup:MTLSize(width:32,height:2,depth:2));e.memoryBarrier(scope:.buffers)
-            if tap>0 {
+            if tap>0, fused==nil, let tb {
                 e.setComputePipelineState(add);e.setBuffer(tb,offset:0,index:0);e.setBuffer(rb,offset:0,index:1)
                 var count=UInt32(t*h*w*o);e.setBytes(&count,length:4,index:2)
                 e.dispatchThreads(MTLSize(width:Int(count),height:1,depth:1),threadsPerThreadgroup:MTLSize(width:256,height:1,depth:1));e.memoryBarrier(scope:.buffers)

@@ -40,9 +40,25 @@ func roiTemporalNoise(
 /// not depend on which clip or window the frame is drawn in: two clips that share video time start from the same noise
 /// there, and their pictures agree more where the clips are cross-faded.
 func roiTimelineNoise(seed: UInt64, first: Int, count: Int, plane: Int) -> MLXArray {
-    let frames = (first ..< first + count).map { index -> MLXArray in
-        let key = MLXRandom.key(seed &* 0x9E37_79B9_7F4A_7C15 &+ UInt64(index))
+    func keyed(_ index: Int) -> MLXArray {
+        let key = MLXRandom.key(seed &* 0x9E37_79B9_7F4A_7C15 &+ UInt64(bitPattern: Int64(index)))
         return MLXRandom.normal([plane, 128], key: key)
+    }
+    // LTX_ROI_TEMPORAL_NOISE_CORRELATION rho > 0: an AR(1) time line, n_t = rho n_(t-1) + sqrt(1 - rho^2) e_t, started
+    // `lead` frames early so that it has settled (rho^lead < 1%) and still depends only on video time, not on the clip.
+    // A one-step student draws its picture almost straight from the noise; independent noise per latent frame made its
+    // restored area sway every 8 frames (dmd-gan).
+    let rho = max(0, min(0.99, ProcessInfo.processInfo.environment["LTX_ROI_TEMPORAL_NOISE_CORRELATION"]
+        .flatMap(Float.init) ?? 0))
+    guard rho > 0 else { return MLX.concatenated((first ..< first + count).map(keyed), axis: 0) }
+    let lead = min(64, Int((log(0.01) / log(Double(rho))).rounded(.up)))
+    let innovation = sqrt(1 - rho * rho)
+    var state = keyed(first - lead)
+    var frames: [MLXArray] = []
+    frames.reserveCapacity(count)
+    for index in (first - lead + 1) ..< (first + count) {
+        state = state * rho + keyed(index) * innovation
+        if index >= first { frames.append(state) }
     }
     return MLX.concatenated(frames, axis: 0)
 }
@@ -108,7 +124,7 @@ struct ROIDenoiseWindow: @unchecked Sendable {
     let draw2d: MLXArray
     let rowSelect: MLXArray
     let subset: [Int32]?
-    let rope: (cosine: NDArray, sine: NDArray)?
+    let rope: ROIRope?
     /// (tokens, 128): the target tokens followed by the reference tokens
     var latent: MLXArray
     /// (tokens, 128) added to the DiT's input at every step: the control maps on the drawn tokens, zero elsewhere
@@ -116,6 +132,8 @@ struct ROIDenoiseWindow: @unchecked Sendable {
     var injection: MLXArray? = nil
     /// Set by `denoiseROI` (sequential windows only) when LTX_ROI_REFERENCE_CACHE=1 asks for the reference-token cache.
     var referenceCacheKey: Int? = nil
+    /// Rows of `subset` that are target tokens; nil: the first half (target and reference pruned alike)
+    var targetRows: Int? = nil
 }
 
 /// The 12 four-block Core AI groups written by scripts/apple/export_ltx23_dit_block_coreai.py (LoRA baked in,
@@ -155,22 +173,26 @@ private final class ROIRefineOutputBuffers {
     }
 }
 
+/// RoPE rows of a token subset, handed from the window to the DiT (read-only once made).
+struct ROIRope: @unchecked Sendable {
+    let cosine: MLXArray
+    let sine: MLXArray
+}
+
 @available(macOS 27.0, *)
 final class CoreAIDiTGroups: @unchecked Sendable {
     private let nativeMXFP8: ROIRefineMXFP8?
     private func runNativeMX(x: MLXArray, modulation: MLXArray, rowSelect: MLXArray,
-                             promptModulation: MLXArray, rope: (cosine: NDArray, sine: NDArray)?,
+                             promptModulation: MLXArray, rope: ROIRope?,
                              negative: Bool = false, paired: Bool = false, skip: Bool = false,
                              referenceCache: ROIRefineMXFP8.ReferenceCache? = nil) throws -> (MLXArray, MLXArray?)? {
         guard let nativeMXFP8 else { return nil }
-        guard let context = negative ? negativeContext : constant["context"],
-              let cosine = rope?.cosine ?? constant["rope_cosine"],
-              let sine = rope?.sine ?? constant["rope_sine"] else {
+        guard let constants = mlxConstants, let context = negative ? constants.negative : constants.context else {
             throw LTXError.invalidConfiguration("MXFP8 constants not set")
         }
         return try nativeMXFP8.run(x: x, modulation: modulation, rowSelect: rowSelect,
-            promptModulation: promptModulation, context: Self.mlx(context, shape: context.shape),
-            cosine: Self.mlx(cosine, shape: cosine.shape), sine: Self.mlx(sine, shape: sine.shape),
+            promptModulation: promptModulation, context: context,
+            cosine: rope?.cosine ?? constants.cosine, sine: rope?.sine ?? constants.sine,
             stgBlocks: Self.stgBlocks, paired: paired, skip: skip, referenceCache: referenceCache)
     }
     func releaseReferenceCache() { nativeMXFP8?.releaseReferenceCache() }
@@ -243,6 +265,9 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     private var constant: [String: NDArray] = [:]
     /// The negative prompt's context for CFG (constants' context_negative), when the constants hold one.
     private var negativeContext: NDArray?
+    /// The same constants as MLX arrays. The native MXFP8 DiT reads only these: converting the RoPE tables (up to
+    /// 134 MB at 121 frames) to Core AI NDArrays and back cost about a second each time a scene's constants were set.
+    private var mlxConstants: (context: MLXArray, cosine: MLXArray, sine: MLXArray, negative: MLXArray?)?
 
     /// Whether the groups perturb exactly `stgBlocks` in the STG pass: each group holding an STG block takes the
     /// self_attn_skip input and its perturbed layers are precisely its STG blocks.
@@ -256,7 +281,7 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             return wanted.isEmpty || (group.selfAttentionSkip && Set(group.selfAttentionSkipLayers) == wanted)
         }
     }
-    var hasNegativeContext: Bool { negativeContext != nil }
+    var hasNegativeContext: Bool { mlxConstants?.negative != nil }
 
     func setConstants(context: MLXArray, cosine: MLXArray, sine: MLXArray, negativeContext: MLXArray? = nil) {
         // A persistent function may internally cache a shape-specific GPU
@@ -267,6 +292,14 @@ final class CoreAIDiTGroups: @unchecked Sendable {
             retainedFunctions.clear()
             retainedShape = nil
             retainedConstantsShape = signature
+        }
+        let float = (context.asType(.float32), cosine.asType(.float32), sine.asType(.float32),
+                     negativeContext?.asType(.float32))
+        mlxConstants = (float.0, float.1, float.2, float.3)
+        guard nativeMXFP8 == nil else {   // the native layers never read the Core AI copies
+            constant = [:]
+            self.negativeContext = nil
+            return
         }
         constant = [
             "context": NDArray(scalars: context.asArray(Float.self), shape: context.shape),
@@ -396,11 +429,11 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// `negative` runs the blocks on the negative prompt's context (CFG); `skipSelfAttention` the STG pass.
     func callAsFunction(
         x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
-        rope: (cosine: NDArray, sine: NDArray)? = nil, negative: Bool = false, skipSelfAttention: Bool = false,
+        rope: ROIRope? = nil, negative: Bool = false, skipSelfAttention: Bool = false,
         referenceCache: ROIRefineMXFP8.ReferenceCache? = nil
     ) async throws -> MLXArray {
-        guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
-        if negative, negativeContext == nil {
+        guard mlxConstants != nil else { throw LTXError.invalidConfiguration("setConstants was not called") }
+        if negative, mlxConstants?.negative == nil {
             throw LTXError.invalidConfiguration("CFG needs constants exported with --negative-prompt-embedding")
         }
         if negative, groups.contains(where: \.contextKV) {
@@ -414,10 +447,11 @@ final class CoreAIDiTGroups: @unchecked Sendable {
         // The step's shared inputs are built once and reused by all 12 groups, and each group's output NDArray is
         // fed straight to the next group: only x enters from MLX and leaves to MLX once per step.
         let start = Date()
+        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, negative: negative, skip: skipSelfAttention, referenceCache: referenceCache) { return result.0 }
         var shared = constant
         if let rope {   // a token subset carries its own positions
-            shared["rope_cosine"] = rope.cosine
-            shared["rope_sine"] = rope.sine
+            shared["rope_cosine"] = NDArray(scalars: rope.cosine.asArray(Float.self), shape: rope.cosine.shape)
+            shared["rope_sine"] = NDArray(scalars: rope.sine.asArray(Float.self), shape: rope.sine.shape)
         }
         shared["modulation"] = NDArray(scalars: modulation.asArray(Float.self), shape: modulation.shape)
         shared["row_select"] = NDArray(scalars: rowSelect.asArray(Float.self), shape: rowSelect.shape)
@@ -425,7 +459,6 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                                               shape: promptModulation.shape)
         if negative { shared["context"] = negativeContext }
         matchRetainedShape(x, shared: shared)
-        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, negative: negative, skip: skipSelfAttention, referenceCache: referenceCache) { return result.0 }
         let hidden = try await runGroups(groups.indices, hidden: NDArray(scalars: x.asArray(Float.self), shape: x.shape),
                                          shared: shared, step: step, skipSelfAttention: skipSelfAttention)
         shared.removeAll()
@@ -438,18 +471,19 @@ final class CoreAIDiTGroups: @unchecked Sendable {
     /// once and the perturbed pass branches off there (about 5 of 12 groups extra for block 28, not 12).
     func conditionalAndPerturbed(
         x: MLXArray, modulation: MLXArray, rowSelect: MLXArray, promptModulation: MLXArray, step: Int,
-        rope: (cosine: NDArray, sine: NDArray)? = nil
+        rope: ROIRope? = nil
     ) async throws -> (conditional: MLXArray, perturbed: MLXArray) {
-        guard !constant.isEmpty else { throw LTXError.invalidConfiguration("setConstants was not called") }
+        guard mlxConstants != nil else { throw LTXError.invalidConfiguration("setConstants was not called") }
         guard supportsSelfAttentionSkip else {
             throw LTXError.invalidConfiguration(
                 "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
                 + "--stg-blocks covering exactly those blocks")
         }
+        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, paired: true) { return (result.0, result.1!) }
         var shared = constant
         if let rope {
-            shared["rope_cosine"] = rope.cosine
-            shared["rope_sine"] = rope.sine
+            shared["rope_cosine"] = NDArray(scalars: rope.cosine.asArray(Float.self), shape: rope.cosine.shape)
+            shared["rope_sine"] = NDArray(scalars: rope.sine.asArray(Float.self), shape: rope.sine.shape)
         }
         shared["modulation"] = NDArray(scalars: modulation.asArray(Float.self), shape: modulation.shape)
         shared["row_select"] = NDArray(scalars: rowSelect.asArray(Float.self), shape: rowSelect.shape)
@@ -457,7 +491,6 @@ final class CoreAIDiTGroups: @unchecked Sendable {
                                               shape: promptModulation.shape)
         let start = Date()
         matchRetainedShape(x, shared: shared)
-        if let result = try runNativeMX(x: x, modulation: modulation, rowSelect: rowSelect, promptModulation: promptModulation, rope: rope, paired: true) { return (result.0, result.1!) }
         guard let branch = layerGroups.firstIndex(where: { !Set($0).isDisjoint(with: Self.stgBlocks) }) else {
             throw LTXError.invalidConfiguration(
                 "STG on blocks \(Self.stgBlocks.sorted()) needs DiT groups exported with --self-attn-skip-input "
@@ -825,6 +858,32 @@ struct ROIRefineConstants: @unchecked Sendable {  // read-only after init
             sigmas: wanted + [0], arrays: remapped, metadata: metadata, exportedRows: rows.map { exportedRows[$0] }, path: path)
     }
 
+    /// The constants of a shorter window (8n + 1 frames) cut from these. Only the RoPE depends on the window length,
+    /// and a short window's positions are the first latent frames of a long one, for the target rows and the
+    /// reference rows alike: the pack's constants-f65 equal constants-f121 cut this way, bit for bit.
+    func windowed(frames: Int) throws -> ROIRefineConstants {
+        guard let exported = metadata["frames"].flatMap(Int.init), frames < exported else { return self }
+        guard frames >= 9, (frames - 1) % 8 == 0, let cosine = arrays["rope_cosine"], let sine = arrays["rope_sine"]
+        else { throw LTXError.invalidConfiguration("cannot cut a \(frames)-frame window from \(path)") }
+        let half = cosine.dim(1) / 2, exportedLatents = (exported - 1) / 8 + 1
+        guard half * 2 == cosine.dim(1), half % exportedLatents == 0 else {
+            throw LTXError.invalidConfiguration("\(path) RoPE rows do not split into \(exportedLatents) latent frames")
+        }
+        let rows = ((frames - 1) / 8 + 1) * (half / exportedLatents)
+        func cut(_ table: MLXArray) -> MLXArray {
+            MLX.concatenated([table[0..., 0 ..< rows], table[0..., half ..< half + rows]], axis: 1)
+        }
+        var cutArrays = arrays
+        cutArrays["rope_cosine"] = cut(cosine)
+        cutArrays["rope_sine"] = cut(sine)
+        var cutMetadata = metadata
+        cutMetadata["frames"] = String(frames)
+        cutMetadata["tokens"] = String(2 * rows)
+        return ROIRefineConstants(
+            sigmas: sigmas, arrays: cutArrays, metadata: cutMetadata, exportedRows: exportedRows,
+            path: "\(path)#frames-\(frames)")
+    }
+
     subscript(_ name: String) -> MLXArray {
         guard let value = arrays[name] else { fatalError("ROI refine constants lack \(name)") }
         return value
@@ -915,16 +974,31 @@ extension LTXPipeline {
         constants: ROIRefineConstants, dit: CoreAIDiTGroups, seed: UInt64,
         initialTargetNoise: ROIRefineInitialNoise? = nil, keep: [Bool]? = nil
     ) async throws -> MLXArray {
+        // LTX_ROI_DENOISE_TIMING=1: where a window's denoise time goes (prepare, each DiT step, finish)
+        let timed = ProcessInfo.processInfo.environment["LTX_ROI_DENOISE_TIMING"] == "1"
+        var mark = Date()
+        func lap(_ label: String) {
+            guard timed else { return }
+            let now = Date()
+            FileHandle.standardError.write(Data(String(format: "ROI Refine: denoise-timing %@ %.3f\n", label,
+                                                       now.timeIntervalSince(mark)).utf8))
+            mark = now
+        }
         var window = try prepareROIDenoise(
             source: source, reference: reference, tokenMask: tokenMask, shape: shape, constants: constants,
             seed: seed, initialTargetNoise: initialTargetNoise, keep: keep)
+        lap("prepare rows=\(window.latent.dim(0)) target=\(window.targetRows ?? window.latent.dim(0) / 2)")
         if ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_CACHE"] == "1" {
             window.referenceCacheKey = Int.random(in: 1 ..< Int.max)
         }
         for step in 0 ..< (constants.sigmas.count - 1) {
             window = try await roiDenoiseStep(window, step: step, constants: constants, dit: dit)
+            lap("step\(step)")
         }
-        return finishROIDenoise(window)
+        let finished = finishROIDenoise(window)
+        if timed { MLX.eval(finished) }
+        lap("finish")
+        return finished
     }
 
     /// The window's tokens re-noised to sigmas[0] (see `denoiseROI`). `allowPruning: false` keeps every token, as
@@ -977,7 +1051,8 @@ extension LTXPipeline {
         // but off by default: Core AI holds ~2.5 GB more for every token count it meets, and a long export with
         // pruning grew the server past 60 GB until the GPU command buffers failed.
         var subset: [Int32]? = nil
-        var rope: (cosine: NDArray, sine: NDArray)? = nil
+        var targetRows: Int? = nil   // rows of `subset` that are target tokens (nil: half of it)
+        var rope: ROIRope? = nil
         if downscaledReference {
             guard let file = ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_ROPE"] else {
                 throw LTXError.invalidConfiguration("a downscaled reference needs LTX_ROI_REFERENCE_ROPE")
@@ -986,8 +1061,7 @@ extension LTXPipeline {
             guard let cosine = arrays["rope_cosine"], let sine = arrays["rope_sine"], cosine.dim(1) == clean.dim(0) else {
                 throw LTXError.invalidConfiguration("LTX_ROI_REFERENCE_ROPE does not hold \(clean.dim(0)) positions")
             }
-            rope = (NDArray(scalars: cosine.asType(.float32).asArray(Float.self), shape: cosine.shape),
-                    NDArray(scalars: sine.asType(.float32).asArray(Float.self), shape: sine.shape))
+            rope = ROIRope(cosine: cosine.asType(.float32), sine: sine.asType(.float32))
         }
         let margin = allowPruning && !downscaledReference && keep == nil
             ? ProcessInfo.processInfo.environment["LTX_ROI_PRUNE_MARGIN"].flatMap(Int.init) ?? -1 : -1
@@ -998,22 +1072,25 @@ extension LTXPipeline {
                 throw LTXError.invalidConfiguration("keep footprint has \(keep.count) tokens, not \(target)")
             }
             let kept = keep.indices.filter { keep[$0] }.map(Int32.init)
-            if !kept.isEmpty, kept.count < target {
-                let indices = kept + kept.map { $0 + Int32(target) }
+            if !kept.isEmpty, kept.count < target || ROIFusedReference.active {
+                let indices = kept + (ROIFusedReference.active ? [] : kept.map { $0 + Int32(target) })
                 subset = indices
+                targetRows = kept.count
                 let gather = MLXArray(indices)
                 clean = clean[gather]
                 draw = draw[gather]
                 noise = noise[gather]
                 let cosine = constants["rope_cosine"][0..., gather], sine = constants["rope_sine"][0..., gather]
-                rope = (NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
-                        NDArray(scalars: sine.asArray(Float.self), shape: sine.shape))
+                rope = ROIRope(cosine: cosine, sine: sine)
             }
-        } else if margin >= 0 {
+        } else if margin >= 0 || (ROIFusedReference.active && !downscaledReference) {
+            let margin = max(margin, 0) + (margin < 0 ? Int.max / 4 : 0)   // fused without pruning: every target token
             // One spatial footprint for all latent frames: the union of every frame's drawn tokens, grown by the
             // margin. The kept continuation frames have no drawn tokens of their own, and dropping them would cut
             // the window off from the previous window's detail.
             let plane = shape.height * shape.width
+            func footprintPlane(_ margin: Int) -> [Bool] {
+            if margin >= max(shape.height, shape.width) { return [Bool](repeating: true, count: plane) }
             var footprint = [Bool](repeating: false, count: plane)
             for frame in 0 ..< shape.frames {
                 for y in 0 ..< shape.height {
@@ -1047,18 +1124,27 @@ extension LTXPipeline {
                 for cell in ring.prefix(wanted - count) { footprint[cell] = true }
                 count = footprint.filter { $0 }.count
             }
+            return footprint
+            }
+            let footprint = footprintPlane(margin)
+            // Experiment (LTX_ROI_REFERENCE_MARGIN=k): the reference rows keep only the drawn region grown by k cells.
+            // Elsewhere the reference repeats the clean source that the kept target rows already carry. Untrained.
+            let referenceFootprint = ROIFusedReference.active ? [Bool](repeating: false, count: plane)
+                : ProcessInfo.processInfo.environment["LTX_ROI_REFERENCE_MARGIN"]
+                .flatMap(Int.init).map { footprintPlane(min($0, margin)) } ?? footprint
             let near = (0 ..< target).map { footprint[$0 % plane] }
             let kept = near.indices.filter { near[$0] }.map(Int32.init)
-            if !kept.isEmpty, kept.count < target {
-                let indices = kept + kept.map { $0 + Int32(target) }
+            let referenceKept = (0 ..< target).filter { referenceFootprint[$0 % plane] }.map(Int32.init)
+            if !kept.isEmpty, kept.count < target || referenceKept.count < kept.count {
+                let indices = kept + referenceKept.map { $0 + Int32(target) }
                 subset = indices
+                targetRows = kept.count
                 let gather = MLXArray(indices)
                 clean = clean[gather]
                 draw = draw[gather]
                 noise = noise[gather]
                 let cosine = constants["rope_cosine"][0..., gather], sine = constants["rope_sine"][0..., gather]
-                rope = (NDArray(scalars: cosine.asArray(Float.self), shape: cosine.shape),
-                        NDArray(scalars: sine.asArray(Float.self), shape: sine.shape))
+                rope = ROIRope(cosine: cosine, sine: sine)
             }
         }
         let tokens = clean.dim(0)
@@ -1084,7 +1170,7 @@ extension LTXPipeline {
         ])
         return ROIDenoiseWindow(
             shape: shape, sourceTokens: sourceTokens, clean: clean, draw2d: draw2d, rowSelect: rowSelect,
-            subset: subset, rope: rope, latent: latent, injection: injection)
+            subset: subset, rope: rope, latent: latent, injection: injection, targetRows: targetRows)
     }
 
     /// One Euler step (`step` of the constants' schedule) of `window`, with CFG / STG when `ROIRefineGuidance` asks.
@@ -1100,7 +1186,11 @@ extension LTXPipeline {
         var latent = window.latent
         let guidance = ROIRefineGuidance.current
         do {
-            let x = MLX.matmul(window.injection.map { latent + $0 } ?? latent, patchWeight.transposed()) + patchBias
+            let injected = window.injection.map { latent + $0 } ?? latent
+            // fused reference: the student was trained with x0 = (latent + injection) - sigma v (ltx-core's X0Model reads the
+            // injected latent), so the update starts from the injected latent; map-injection packs keep the plain latent
+            let base = ROIFusedReference.active ? injected : latent
+            let x = MLX.matmul(injected, patchWeight.transposed()) + patchBias
             let embedding = MLX.matmul(rowSelect, constants["embedding_\(step)"])  // (T, 4096)
             let shift = table[0] + embedding, scale = table[1] + embedding
             // the guided passes send the same inputs several times: each pass gets its own copy
@@ -1119,7 +1209,7 @@ extension LTXPipeline {
             }
             // reference-token cache: only for the single conditional pass of a guidance-distilled model
             let referenceCache: ROIRefineMXFP8.ReferenceCache? = window.referenceCacheKey.flatMap { key in
-                let target = window.subset.map { $0.count / 2 } ?? window.sourceTokens.dim(0)
+                let target = window.targetRows ?? window.subset.map { $0.count / 2 } ?? window.sourceTokens.dim(0)
                 return guidance.cfg == 1 && guidance.stg == 0
                     ? (step == 0 ? .store(key: key, target: target) : .use(key: key, target: target)) : nil
             }
@@ -1154,7 +1244,7 @@ extension LTXPipeline {
                 // reference tokens are their own x0): cond + (cfg - 1)(cond - neg) + stg (cond - perturbed), then
                 // rescaled towards cond's standard deviation, and the kept tokens put back.
                 let tokenSigma = MLX.where(draw2d, MLXArray(sigma), MLXArray(Float(0)))
-                func x0(_ v: MLXArray) -> MLXArray { latent - tokenSigma * v }
+                func x0(_ v: MLXArray) -> MLXArray { base - tokenSigma * v }
                 let condX0 = x0(conditional)
                 var guided = condX0
                 if guidance.cfg != 1 {
@@ -1172,9 +1262,9 @@ extension LTXPipeline {
                 guided = MLX.where(draw2d, guided, clean)
                 trace["guided_x0"] = guided
                 // Euler from the guided x0: x_next = x0 + (next / sigma)(x - x0); at next = 0 it is x0 itself.
-                latent = MLX.where(draw2d, guided + MLXArray(next / sigma) * (latent - guided), clean)
+                latent = MLX.where(draw2d, guided + MLXArray(next / sigma) * (base - guided), clean)
             } else {
-                latent = MLX.where(draw2d, latent + MLXArray(next - sigma) * conditional, clean)
+                latent = MLX.where(draw2d, base + MLXArray(next - sigma) * conditional, clean)
             }
             MLX.eval(latent)
             trace["latent_out"] = latent
@@ -1191,7 +1281,7 @@ extension LTXPipeline {
     func finishROIDenoise(_ window: ROIDenoiseWindow) -> MLXArray {
         let target = window.sourceTokens.dim(0)
         if let subset = window.subset {   // put the refined subset back among the untouched target tokens
-            let kept = subset.count / 2
+            let kept = window.targetRows ?? subset.count / 2
             var full = window.sourceTokens
             full[MLXArray(Array(subset[0 ..< kept]))] = window.latent[0 ..< kept]
             return unpatchify(full[.newAxis], shape: window.shape)

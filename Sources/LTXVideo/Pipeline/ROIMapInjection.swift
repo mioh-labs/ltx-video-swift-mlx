@@ -22,6 +22,30 @@ enum ROIMapInjectionHandOff {
     }
 }
 
+/// Packs with "fusedReference" {"injector": file}: the student reads the reference (mosaic) latent through one learned
+/// 128x128 layer ADDED to its drawn tokens (before patchify), and the DiT gets no reference tokens at all
+/// (FUSED_REF in scripts/training/ltx_trainer_dmd.py). Set once by the server; read by `prepareROIDenoise`.
+enum ROIFusedReference {
+    nonisolated(unsafe) private(set) static var weight: MLXArray?
+    static var active: Bool { weight != nil }
+
+    static func load(_ url: URL) throws {
+        guard let w = try loadArrays(url: url)["reference_injector.weight"], w.shape == [128, 128] else {
+            throw LTXError.invalidConfiguration("fused reference: \(url.lastPathComponent) has no 128x128 reference_injector.weight")
+        }
+        weight = w.asType(.float32)
+    }
+
+    /// The injection latent (1, 128, F, H, W) for a reference latent of the same shape; nil when not a fused pack.
+    static func injection(_ reference: MLXArray?) -> MLXArray? {
+        guard let weight, let reference else { return nil }
+        let channelsLast = reference.asType(.float32).transposed(0, 2, 3, 4, 1)          // (1, F, H, W, 128)
+        let result = MLX.matmul(channelsLast, weight.T).transposed(0, 4, 1, 2, 3)          // tokens @ W.T
+        MLX.eval(result)
+        return result
+    }
+}
+
 @available(macOS 27.0, *)
 struct ROIMapInjection {
     /// EdgeNet weights by PyTorch name; convolutions in MLX layout (out, kh, kw, in).
